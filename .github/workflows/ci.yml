@@ -36,6 +36,24 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  qdrant:
+    runs-on: ubuntu-latest
+    services:
+      qdrant:
+        image: qdrant/qdrant:v1.20.4
+        ports:
+          - 6334:6334
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Wait for Qdrant
+        run: timeout 60 bash -c 'until (echo > /dev/tcp/localhost/6334) 2> /dev/null; do sleep 1; done'
+
+      - name: Tests
+        run: cargo test --features qdrant --test qdrant -- --ignored
+
   msrv:
     runs-on: ubuntu-latest
     steps:

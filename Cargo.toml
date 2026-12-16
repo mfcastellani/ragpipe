@@ -1,6 +1,6 @@
 [package]
 name = "ragpipe"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Streaming-first RAG pipelines in Rust"
 license = "MIT OR Apache-2.0"
@@ -25,6 +25,7 @@ sha2 = "0.11"
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 tiktoken-rs = { version = "0.12", optional = true }
 tracing = { version = "0.1", optional = true }
+qdrant-client = { version = "1.20", default-features = false, features = ["serde"], optional = true }
 
 [features]
 default = ["tracing"]
@@ -32,6 +33,7 @@ tracing = ["dep:tracing"]
 ndjson = []
 markdown = ["dep:pulldown-cmark"]
 tiktoken = ["dep:tiktoken-rs"]
+qdrant = ["dep:qdrant-client"]
 
 [dev-dependencies]
 proptest = "1"
@@ -51,3 +53,11 @@ name = "runtime_config"
 [[example]]
 name = "full_rag_pipeline"
 required-features = ["markdown", "tiktoken"]
+
+[[example]]
+name = "qdrant"
+required-features = ["markdown", "qdrant", "tiktoken"]
+
+[[test]]
+name = "qdrant"
+required-features = ["qdrant"]

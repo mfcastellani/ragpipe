@@ -66,7 +66,8 @@
 //! }
 //! ```
 //!
-//! See [`document`] for the data types and [`chunk`] for the chunkers.
+//! See [`document`] for the data types, [`chunk`] for the chunkers and [`store`]
+//! for vector stores.
 //!
 //! The same model works on raw bytes:
 //!
@@ -464,6 +465,7 @@
 //! - `tracing` *(default)*: enables optional tracing spans/logging.
 //! - `markdown`: enables `chunk::MarkdownChunker`.
 //! - `tiktoken`: enables `chunk::Tiktoken`, the OpenAI tokenizers.
+//! - `qdrant`: enables `store::qdrant::QdrantStore`.
 //! - `ndjson`: enables NDJSON streaming decoder `ndjson::NdjsonDecoder`.
 //!
 //! ---
@@ -494,6 +496,20 @@ pub mod pipeline;
 pub mod source;
 pub mod store;
 
+/// Compiles the examples in the Markdown files.
+#[cfg(all(
+    doctest,
+    feature = "markdown",
+    feature = "tiktoken",
+    feature = "qdrant"
+))]
+mod markdown_docs {
+    #[doc = include_str!("../README.md")]
+    struct Readme;
+    #[doc = include_str!("../docs/stores.md")]
+    struct Stores;
+}
+
 pub mod prelude {
     //! Convenient imports for most `ragpipe` users.
 
@@ -505,4 +521,5 @@ pub mod prelude {
     pub use crate::pipeline::rate_limit::RateLimiter;
     pub use crate::pipeline::retry::RetryPolicy;
     pub use crate::pipeline::runtime::Runtime;
+    pub use crate::store::VectorStore;
 }

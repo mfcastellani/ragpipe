@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+### Added
+
+- `VectorStore` trait, and `upsert_into` to end a pipeline in a store.
+- `QdrantStore` behind the `qdrant` feature, with `is_transient` and `retry_after` for retry policies.
+
+### Changed
+
+- The README is now an overview. The details moved to `docs/`.
+
 ## 0.3.0 (not published on crates.io)
 
 ### Added
