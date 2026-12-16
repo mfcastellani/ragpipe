@@ -32,7 +32,43 @@
 //!
 //! ## Getting Started
 //!
-//! A minimal streaming pipeline:
+//! Files in, embedded chunks out:
+//!
+//! ```no_run
+//! use std::path::PathBuf;
+//! use std::time::Duration;
+//!
+//! use ragpipe::chunk::Chars;
+//! use ragpipe::document::Chunk;
+//! use ragpipe::pipeline::adapters_try::TryMapPipe;
+//! use ragpipe::prelude::*;
+//!
+//! # async fn embed_batch(_: &[Chunk]) -> ragpipe::error::Result<Vec<EmbeddedChunk>> { todo!() }
+//! # async fn store(_: Vec<EmbeddedChunk>) -> ragpipe::error::Result<()> { todo!() }
+//! #[tokio::main]
+//! async fn main() -> ragpipe::error::Result<()> {
+//!     let pipeline = TryMapPipe::new("load", Document::from_file::<PathBuf>)
+//!         .pipe(TextChunker::new(Chars, 2_000).overlap(200))
+//!         .pipe(Batcher::new(64).max_weight(30_000, |chunk: &Chunk| chunk.size))
+//!         .try_map_ref("embed", |batch| async move { embed_batch(&batch).await })
+//!         .with_rate_limit(RateLimiter::new(500, Duration::from_secs(60)))
+//!         .try_map("store", |batch| async move { store(batch).await });
+//!
+//!     let rt = Runtime::new().concurrency_stage("embed", 8);
+//!     let (tx, _cancel, handle) = rt.spawn_sink(pipeline);
+//!
+//!     for path in ["guide.md", "faq.md"] {
+//!         tx.send(path.into()).await.unwrap();
+//!     }
+//!     drop(tx);
+//!
+//!     handle.await?
+//! }
+//! ```
+//!
+//! See [`document`] for the data types and [`chunk`] for the chunkers.
+//!
+//! The same model works on raw bytes:
 //!
 //! ```no_run
 //! use ragpipe::pipeline::chain::PipeExt;
@@ -292,7 +328,8 @@
 //! # }
 //! ```
 //!
-//! **Note**: output ordering is **not** preserved when `workers > 1`.
+//! **Note**: output ordering is **not** preserved when `workers > 1`, unless the
+//! stage is marked with `.ordered()`.
 //! Concurrency has no effect on `map`, `filter`, `inspect`, or custom
 //! [`Pipe`] implementations.
 //!
@@ -425,7 +462,9 @@
 //! ## Feature Flags
 //!
 //! - `tracing` *(default)*: enables optional tracing spans/logging.
-//! - `ndjson`: enables NDJSON streaming decoder [`ndjson::NdjsonDecoder`].
+//! - `markdown`: enables `chunk::MarkdownChunker`.
+//! - `tiktoken`: enables `chunk::Tiktoken`, the OpenAI tokenizers.
+//! - `ndjson`: enables NDJSON streaming decoder `ndjson::NdjsonDecoder`.
 //!
 //! ---
 //!
@@ -447,6 +486,7 @@
 
 // Public modules
 pub mod chunk;
+pub mod document;
 pub mod error;
 #[cfg(feature = "ndjson")]
 pub mod ndjson;
@@ -457,8 +497,12 @@ pub mod store;
 pub mod prelude {
     //! Convenient imports for most `ragpipe` users.
 
+    pub use crate::chunk::{Chunker, TextChunker, TokenChunker};
+    pub use crate::document::{Chunk, Document, EmbeddedChunk};
+    pub use crate::pipeline::batch::Batcher;
     pub use crate::pipeline::cancel::CancelToken;
     pub use crate::pipeline::chain::PipeExt;
+    pub use crate::pipeline::rate_limit::RateLimiter;
     pub use crate::pipeline::retry::RetryPolicy;
     pub use crate::pipeline::runtime::Runtime;
 }

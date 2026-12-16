@@ -7,8 +7,8 @@ use ragpipe::pipeline::cancel::CancelToken;
 use ragpipe::pipeline::chain::PipeExt;
 use ragpipe::pipeline::pipe::Pipe;
 use ragpipe::pipeline::runtime::Runtime;
-use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Notify;
+use tokio::sync::mpsc::{Receiver, Sender};
 
 struct BurstSource {
     about_to_block: Arc<Notify>,

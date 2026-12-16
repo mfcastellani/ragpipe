@@ -9,8 +9,8 @@
 //! - Fail fast on critical errors
 //! - Combine multiple error strategies in one pipeline
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use ragpipe::error::{Error, Result};

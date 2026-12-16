@@ -7,7 +7,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
 use crate::pipeline::cancel::CancelToken;
-use crate::pipeline::config::{StageConfig, STAGE_CONFIG};
+use crate::pipeline::config::{STAGE_CONFIG, StageConfig};
 use crate::pipeline::pipe::Pipe;
 
 pub struct Runtime {
@@ -50,7 +50,7 @@ impl Runtime {
     ///
     /// When `workers > 1`, items are dispatched to a pool of `workers` async
     /// tasks that all read from the same input channel concurrently. Output
-    /// ordering is **not** preserved.
+    /// ordering is **not** preserved unless the stage is marked `.ordered()`.
     ///
     /// This setting has no effect on `map`, `filter`, `inspect`, or custom
     /// [`Pipe`] implementations — only `try_map` and `try_map_ref` stages read

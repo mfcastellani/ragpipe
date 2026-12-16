@@ -1,6 +1,23 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.3.0 (not published on crates.io)
+
+### Added
+
+- `Document`, `Chunk` and `EmbeddedChunk`, with JSON metadata, byte ranges and deterministic `ChunkId`s.
+- `TextChunker` and `TokenChunker`, sized in tokens and with overlap. `MarkdownChunker` behind the `markdown` feature.
+- `Chunker` and `Tokenizer` traits. `Chars` tokenizer, and `Tiktoken` behind the `tiktoken` feature.
+- `Batcher` (by count, weight and time) and `flatten`.
+- `RateLimiter` and `with_rate_limit`.
+- `.ordered()`, to keep input order in stages with several workers.
+
+### Changed (breaking)
+
+- `TryMapRefPipe::new` is now `TryMapPipe::by_ref`. `try_map_ref` itself did not change.
+- `serde` and `serde_json` are no longer optional.
+- Minimum supported Rust version is 1.100, and the crate uses edition 2024.
+
+## 0.2.0
 
 ### Changed (breaking)
 

@@ -30,7 +30,9 @@ jobs:
         run: cargo test --no-default-features
 
       - name: Docs
-        run: cargo doc --all-features --no-deps
+        run: |
+          cargo doc --no-deps
+          cargo doc --all-features --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -40,7 +42,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # Keep in sync with `rust-version` in Cargo.toml.
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@1.100
 
       - name: Check
         run: cargo check --all-features

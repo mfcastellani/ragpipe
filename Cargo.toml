@@ -1,29 +1,37 @@
 [package]
 name = "ragpipe"
-version = "0.2.0"
-edition = "2021"
+version = "0.3.0"
+edition = "2024"
 description = "Streaming-first RAG pipelines in Rust"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/mfcastellani/ragpipe"
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.100"
 keywords = ["rag", "llm", "streaming", "ai", "pipeline"]
 categories = ["asynchronous", "data-processing"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 tokio-util = "0.7"
 async-trait = "0.1"
 bytes = "1"
-thiserror = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+pulldown-cmark = { version = "0.13", default-features = false, optional = true }
+tiktoken-rs = { version = "0.12", optional = true }
 tracing = { version = "0.1", optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
 
 [features]
 default = ["tracing"]
 tracing = ["dep:tracing"]
-ndjson = ["dep:serde", "dep:serde_json"]
+ndjson = []
+markdown = ["dep:pulldown-cmark"]
+tiktoken = ["dep:tiktoken-rs"]
 
 [dev-dependencies]
 proptest = "1"
@@ -39,3 +47,7 @@ required-features = ["ndjson"]
 
 [[example]]
 name = "runtime_config"
+
+[[example]]
+name = "full_rag_pipeline"
+required-features = ["markdown", "tiktoken"]

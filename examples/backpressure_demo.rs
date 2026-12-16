@@ -7,8 +7,8 @@
 //! It shows the difference between small and large buffer sizes and how
 //! the pipeline naturally regulates flow when downstream is slower.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -17,8 +17,8 @@ use ragpipe::pipeline::cancel::CancelToken;
 use ragpipe::pipeline::chain::PipeExt;
 use ragpipe::pipeline::pipe::Pipe;
 use ragpipe::pipeline::runtime::Runtime;
-use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Notify;
+use tokio::sync::mpsc::{Receiver, Sender};
 
 /// Fast data source that produces items quickly
 struct FastSource {

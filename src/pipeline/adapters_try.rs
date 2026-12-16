@@ -1,64 +1,62 @@
 use std::future::Future;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc::{Receiver, Sender};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 
 use crate::error::{Error, Result};
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::config::STAGE_CONFIG;
 use crate::pipeline::pipe::Pipe;
+use crate::pipeline::rate_limit::RateLimiter;
 use crate::pipeline::retry::{ErrorAction, ErrorContext, ErrorHandler, RetryPolicy};
 use crate::pipeline::stage;
 
-pub struct TryMapPipe<F> {
-    f: Arc<F>,
-    settings: Settings,
-}
+/// Passes items to the closure by value. See [`TryMapPipe::new`].
+pub struct ByValue;
 
-pub struct TryMapRefPipe<F> {
+/// Passes items to the closure in an `Arc`. See [`TryMapPipe::by_ref`].
+pub struct ByRef;
+
+/// Fallible async stage with retries, created by `try_map` and `try_map_ref`.
+///
+/// Create it directly to use it as the first stage of a pipeline.
+pub struct TryMapPipe<F, K = ByValue> {
     f: Arc<F>,
     settings: Settings,
+    _kind: PhantomData<fn() -> K>,
 }
 
 impl<F> TryMapPipe<F> {
+    /// `f` takes each item by value, as with `try_map`.
     pub fn new(stage: &'static str, f: F) -> Self {
-        Self {
-            f: Arc::new(f),
-            settings: Settings::new(stage),
-        }
-    }
-
-    /// Configure retry policy for this stage.
-    ///
-    /// `RetryPolicy::new(max_attempts)` does not retry by default until
-    /// `retry_if(...)` is configured.
-    pub fn with_retry(mut self, policy: RetryPolicy) -> Self {
-        self.settings.retry_policy = policy;
-        self
-    }
-
-    /// Install a per-item error handler.
-    ///
-    /// If set, this handler overrides the policy's default retry/fail decision.
-    /// `ErrorAction::Retry` still obeys `max_attempts`.
-    pub fn on_error<H>(mut self, handler: H) -> Self
-    where
-        H: for<'a> Fn(ErrorContext<'a>) -> ErrorAction + Send + Sync + 'static,
-    {
-        self.settings.error_handler = Some(ErrorHandler::new(handler));
-        self
+        Self::with_kind(stage, f)
     }
 }
 
-impl<F> TryMapRefPipe<F> {
-    pub fn new(stage: &'static str, f: F) -> Self {
+impl<F> TryMapPipe<F, ByRef> {
+    /// `f` takes each item in an `Arc`, as with `try_map_ref`.
+    pub fn by_ref(stage: &'static str, f: F) -> Self {
+        Self::with_kind(stage, f)
+    }
+}
+
+impl<F, K> TryMapPipe<F, K> {
+    fn with_kind(stage: &'static str, f: F) -> Self {
         Self {
             f: Arc::new(f),
-            settings: Settings::new(stage),
+            settings: Settings {
+                stage,
+                retry_policy: RetryPolicy::none(),
+                error_handler: None,
+                rate_limit: None,
+                ordered: false,
+            },
+            _kind: PhantomData,
         }
     }
 
@@ -80,6 +78,21 @@ impl<F> TryMapRefPipe<F> {
         H: for<'a> Fn(ErrorContext<'a>) -> ErrorAction + Send + Sync + 'static,
     {
         self.settings.error_handler = Some(ErrorHandler::new(handler));
+        self
+    }
+
+    /// Take one permit from `limiter` before every call, retries included.
+    pub fn with_rate_limit(mut self, limiter: RateLimiter) -> Self {
+        self.settings.rate_limit = Some(limiter);
+        self
+    }
+
+    /// Keep items in input order when the stage has several workers.
+    ///
+    /// A worker that finishes early waits for the items before its own, so one
+    /// slow item eventually holds up the others. Nothing extra is buffered.
+    pub fn ordered(mut self) -> Self {
+        self.settings.ordered = true;
         self
     }
 }
@@ -118,7 +131,7 @@ where
 }
 
 #[async_trait]
-impl<I, O, F, Fut> Pipe<I, O> for TryMapRefPipe<F>
+impl<I, O, F, Fut> Pipe<I, O> for TryMapPipe<F, ByRef>
 where
     I: Send + Sync + 'static,
     O: Send + 'static,
@@ -149,16 +162,8 @@ struct Settings {
     stage: &'static str,
     retry_policy: RetryPolicy,
     error_handler: Option<ErrorHandler>,
-}
-
-impl Settings {
-    fn new(stage: &'static str) -> Self {
-        Self {
-            stage,
-            retry_policy: RetryPolicy::none(),
-            error_handler: None,
-        }
-    }
+    rate_limit: Option<RateLimiter>,
+    ordered: bool,
 }
 
 enum RunResult<O> {
@@ -191,7 +196,10 @@ where
 
     let worker = Arc::new(Worker {
         settings: settings.clone(),
-        input: Mutex::new(input),
+        input: Mutex::new(Intake {
+            items: input,
+            last_done: None,
+        }),
         output,
         cancel,
         hold,
@@ -229,9 +237,21 @@ where
     result
 }
 
+struct Intake<I> {
+    items: Receiver<I>,
+    /// In ordered stages, resolves when the last item taken has been sent.
+    last_done: Option<oneshot::Receiver<()>>,
+}
+
+/// An item's place in the output order.
+struct Turn {
+    previous: Option<oneshot::Receiver<()>>,
+    done: oneshot::Sender<()>,
+}
+
 struct Worker<I, H, O, C> {
     settings: Settings,
-    input: Mutex<Receiver<I>>,
+    input: Mutex<Intake<I>>,
     output: Sender<O>,
     cancel: CancelToken,
     hold: fn(I) -> H,
@@ -246,12 +266,9 @@ where
     async fn run(&self) -> Result<()> {
         let stage = self.settings.stage;
         loop {
-            let next = self
-                .cancel
-                .run_until_cancelled(async { self.input.lock().await.recv().await })
-                .await;
-            let item = match next {
-                Some(Some(item)) => item,
+            let next = self.cancel.run_until_cancelled(self.next_item()).await;
+            let (item, turn) = match next {
+                Some(Some(next)) => next,
                 Some(None) => return Ok(()),
                 None => {
                     stage::log_cancelled(stage, "recv");
@@ -260,17 +277,48 @@ where
             };
 
             let started = Instant::now();
-            match self.run_item(item).await? {
-                RunResult::Emit(value) => {
-                    if !stage::send(&self.output, value, &self.cancel, stage).await {
-                        return Ok(());
-                    }
-                }
-                RunResult::Skip => {}
+            let value = match self.run_item(item).await? {
+                RunResult::Emit(value) => Some(value),
+                RunResult::Skip => None,
                 RunResult::Stop => return Ok(()),
+            };
+
+            let mut done = None;
+            if let Some(turn) = turn {
+                if let Some(previous) = turn.previous {
+                    // An error here means the previous item will never be sent,
+                    // because its worker stopped: the stage is ending.
+                    let Some(Ok(())) = self.cancel.run_until_cancelled(previous).await else {
+                        return Ok(());
+                    };
+                }
+                done = Some(turn.done);
+            }
+            if let Some(value) = value
+                && !stage::send(&self.output, value, &self.cancel, stage).await
+            {
+                return Ok(());
+            }
+            if let Some(done) = done {
+                // Nobody may be waiting, if this was the last item.
+                let _ = done.send(());
             }
             stage::yield_if_slow(started).await;
         }
+    }
+
+    async fn next_item(&self) -> Option<(I, Option<Turn>)> {
+        let mut intake = self.input.lock().await;
+        let item = intake.items.recv().await?;
+        // Taken under the same lock as the item, so turns follow input order.
+        let turn = self.settings.ordered.then(|| {
+            let (done, next_previous) = oneshot::channel();
+            Turn {
+                previous: intake.last_done.replace(next_previous),
+                done,
+            }
+        });
+        Some((item, turn))
     }
 
     async fn run_item(&self, item: I) -> Result<RunResult<O>> {
@@ -278,6 +326,8 @@ where
             stage,
             retry_policy,
             error_handler,
+            rate_limit,
+            ordered: _,
         } = &self.settings;
         let stage = *stage;
         let max_attempts = retry_policy.max_attempts();
@@ -285,6 +335,13 @@ where
         let mut attempt = 1u32;
 
         loop {
+            if let Some(limiter) = rate_limit {
+                let permit = limiter.acquire(1);
+                if self.cancel.run_until_cancelled(permit).await.is_none() {
+                    stage::log_cancelled(stage, "rate_limit");
+                    return Ok(RunResult::Stop);
+                }
+            }
             let call = (self.call)(&mut held, attempt >= max_attempts);
             let error = match self.cancel.run_until_cancelled(call).await {
                 Some(Ok(value)) => return Ok(RunResult::Emit(value)),
@@ -321,7 +378,7 @@ where
                         ErrorAction::Retry => true,
                         ErrorAction::Skip => return Ok(RunResult::Skip),
                         ErrorAction::Fail(mapped) => {
-                            return Err(Error::stage_source(stage, mapped))
+                            return Err(Error::stage_source(stage, mapped));
                         }
                     }
                 }

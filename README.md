@@ -41,6 +41,9 @@ ragpipe exists to make streaming RAG ingestion feel natural in Rust.
 
 ## Features
 
+- Token-aware, text and Markdown chunkers, with overlap
+- Stable chunk ids, so ingesting again does not create duplicates
+- Batching, rate limiting and concurrent calls, optionally in order
 - Streaming by default
 - Bounded channels with backpressure
 - Composable pipeline stages
@@ -62,43 +65,141 @@ ragpipe = { git = "https://github.com/mfcastellani/ragpipe" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Requires Rust 1.85 or newer.
+Requires Rust 1.100 or newer.
+
+Optional features:
+
+| Feature | Adds |
+|---|---|
+| `markdown` | `MarkdownChunker` |
+| `tiktoken` | `Tiktoken`, the OpenAI tokenizers (vocabularies are embedded) |
+| `ndjson` | `NdjsonSource` and `NdjsonDecoder` |
+| `tracing` (default) | tracing spans and events |
 
 ## Quick Example
 
+Files in, embedded chunks out. `embed_batch` and `store` are yours for now;
+ready-made providers are the next milestone.
+
 ```rust
-use ragpipe::chunk::bytes::ByteChunker;
-use ragpipe::pipeline::chain::PipeExt;
-use ragpipe::pipeline::runtime::Runtime;
-use ragpipe::source::fs::FsSource;
-use ragpipe::store::debug::DebugSink;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ragpipe::chunk::{MarkdownChunker, Tiktoken};
+use ragpipe::document::Chunk;
+use ragpipe::pipeline::adapters_try::TryMapPipe;
+use ragpipe::prelude::*;
 
 #[tokio::main]
 async fn main() -> ragpipe::error::Result<()> {
-    let pipeline = FsSource::new("big.txt")
-        .pipe(ByteChunker::new(512))
-        .pipe(DebugSink);
+    let pipeline = TryMapPipe::new("load", Document::from_file::<PathBuf>)
+        .pipe(MarkdownChunker::new(Tiktoken::cl100k_base(), 512).overlap(64))
+        .pipe(Batcher::new(64).max_weight(8_000, |chunk: &Chunk| chunk.size))
+        .try_map_ref("embed", |batch| async move { embed_batch(&batch).await })
+        .with_rate_limit(RateLimiter::new(500, Duration::from_secs(60)))
+        .try_map("store", |batch| async move { store(batch).await });
 
-    let rt = Runtime::new().buffer(128);
+    let rt = Runtime::new().concurrency_stage("embed", 8);
     let (tx, _cancel, handle) = rt.spawn_sink(pipeline);
 
-    // Start the source. Without this trigger, nothing is read.
-    tx.send(()).await.unwrap();
-    drop(tx);
+    for path in ["guide.md", "faq.md"] {
+        tx.send(path.into()).await.unwrap();
+    }
+    drop(tx); // no more input
 
-    // Wait for completion
-    handle.await??;
-
-    Ok(())
+    handle.await?
 }
 ```
 
-`FsSource` reads the file in pieces (64 KiB by default, see
-`read_chunk_bytes`), so file size does not affect memory use.
+[`examples/full_rag_pipeline.rs`](examples/full_rag_pipeline.rs) is a runnable
+version with retries and error handling.
 
-`ByteChunker` sizes are **bytes, not model tokens**. It never splits a UTF-8
-character, and it treats its input as one continuous stream. If each message is
-a separate document, use `ByteChunker::new(512).per_message()`.
+## Documents and chunks
+
+A `Document` has an `id`, its `text` and JSON `metadata`. The id must identify
+the source across runs, such as a path, URL or database key. Build documents
+with `Document::new`, `Document::from_file`, or deserialize them, for example
+with `NdjsonSource::<Document>`.
+
+Each `Chunk` keeps what retrieval needs:
+
+- `range`: its position in the document, for citations
+- `headings`: the sections it is in (Markdown only)
+- `metadata`: copied from the document
+- `size`: in tokens
+- `id`: a UUID derived from the document id, headings and text
+
+Because ids depend on content and not on position, ingesting a document again
+overwrites its chunks, and unchanged chunks keep their ids. Chunks whose text
+changed get new ids, and the old ones stay in your store: until incremental
+ingestion lands (v0.5), delete what is stored for a `document_id` before
+storing its new version.
+
+### Chunkers
+
+| Chunker | Cuts at |
+|---|---|
+| `TextChunker` | paragraphs, then sentences, lines and words |
+| `MarkdownChunker` | sections, then like `TextChunker`; keeps code blocks and tables whole if they fit |
+| `TokenChunker` | exact token windows |
+
+```rust
+use ragpipe::chunk::{Chars, Chunker, TextChunker, Tiktoken};
+
+// Sizes are in tokens of the given tokenizer.
+let chunker = TextChunker::new(Tiktoken::cl100k_base(), 512).overlap(64);
+pipeline.pipe(chunker);
+
+// Chars needs no feature. Chunkers also work without a pipeline.
+let chunks = TextChunker::new(Chars, 2_000).chunk(&document);
+```
+
+Sizes are checked on the final text of each chunk, so they are a real limit and
+not an estimate. Use the tokenizer of the model you embed with: implement
+`Tokenizer` for others, and `Chunker` for your own splitting rules.
+
+`MarkdownChunker` leaves heading lines out of `text` and puts them in
+`headings`. Embed `chunk.embedding_text()`, which includes them.
+
+The whole text of a document is in memory while it is chunked. Memory use is
+bounded by document size times channel capacity, so use a small `buffer_stage`
+for `"chunker"` if documents are large.
+
+### Batching
+
+`Batcher` groups items by count, total weight and time, whichever comes first.
+`flatten` does the opposite:
+
+```rust
+Batcher::new(64)
+    .max_weight(8_000, |chunk: &Chunk| chunk.size)
+    .max_wait(Duration::from_millis(500));
+```
+
+### Raw bytes
+
+`FsSource` streams a file of any size in pieces, and `ByteChunker` cuts a byte
+stream into pieces of at most N **bytes** without splitting UTF-8 characters.
+They work on `Bytes`, not on documents. A source starts when it receives its
+`()` trigger:
+
+```rust
+use ragpipe::chunk::bytes::ByteChunker;
+use ragpipe::source::fs::FsSource;
+use ragpipe::store::debug::DebugSink;
+
+let pipeline = FsSource::new("big.txt")
+    .pipe(ByteChunker::new(512))
+    .pipe(DebugSink);
+
+let (tx, _cancel, handle) = Runtime::new().spawn_sink(pipeline);
+tx.send(()).await.unwrap();
+drop(tx);
+handle.await??;
+```
+
+`ByteChunker` treats its input as one continuous stream. If messages are
+unrelated, use `.per_message()`.
 
 ## NDJSON
 
@@ -250,6 +351,22 @@ let pipeline = source
     .with_retry(retry);
 ```
 
+### Rate limiting
+
+`with_rate_limit` takes one permit per call, retries included. Clones of a
+`RateLimiter` share the quota, also across pipelines:
+
+```rust
+let requests = RateLimiter::new(500, Duration::from_secs(60));
+
+let pipeline = source
+    .try_map_ref("embed", |batch| async move { embed_batch(&batch).await })
+    .with_rate_limit(requests.clone());
+```
+
+For limits on something else, such as tokens per minute, call
+`limiter.acquire(tokens).await` inside the closure.
+
 ### on_error semantics
 
 `on_error` can decide per-item behavior:
@@ -306,7 +423,17 @@ let rt = Runtime::new()
     .concurrency_stage("embed", 4); // 4 parallel embed workers
 ```
 
-Output ordering is **not** preserved when `workers > 1`. This setting only
+Output ordering is **not** preserved when `workers > 1`, unless the stage is
+marked with `.ordered()`:
+
+```rust
+source
+    .try_map("embed", |chunk| async move { embed(chunk).await })
+    .ordered();
+```
+
+Ordering buffers nothing extra, but one slow item eventually holds up the other
+workers. This setting only
 applies to `try_map` / `try_map_ref` stages — `map`, `filter`, `inspect`,
 and custom `Pipe` implementations are unaffected.
 
@@ -406,7 +533,7 @@ With this enabled, ragpipe emits structured spans/events like:
 - ✅ adapters (map/filter/inspect)
 - ✅ basic sources and sinks
 
-### v0.2 (current): reliability
+### v0.2: reliability
 
 - ✅ NDJSON ingestion
 - ✅ `spawn_sink`, `buffer_stage`, `concurrency_stage`
@@ -415,12 +542,12 @@ With this enabled, ragpipe emits structured spans/events like:
 - ✅ stages running in parallel
 - ✅ typed external errors, random jitter and `Retry-After`
 
-### v0.3: RAG building blocks
+### v0.3 (current): RAG building blocks
 
-- `Document`, `Chunk` and `EmbeddedChunk` types with metadata and stable ids
-- token-aware, recursive and Markdown chunkers, with overlap
-- batching stage (by count, tokens or time)
-- ordered concurrency and rate limiting
+- ✅ `Document`, `Chunk` and `EmbeddedChunk` with metadata and stable ids
+- ✅ token, text and Markdown chunkers, with overlap
+- ✅ batching by count, weight or time
+- ✅ ordered concurrency and rate limiting
 
 ### v0.4: end to end
 

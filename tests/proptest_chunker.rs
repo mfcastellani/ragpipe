@@ -37,8 +37,8 @@ fn run_chunker_on(inputs: Vec<Bytes>, chunk_size: usize) -> Vec<Bytes> {
 
         handle.await.expect("join failed").expect("pipeline failed");
         drain.await.expect("drain join failed");
-        let out = collected.lock().expect("mutex poisoned").clone();
-        out
+
+        collected.lock().expect("mutex poisoned").clone()
     })
 }
 

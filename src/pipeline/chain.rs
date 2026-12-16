@@ -9,11 +9,12 @@ use tokio::task::JoinSet;
 use tracing::Instrument;
 
 use crate::error::Result;
-use crate::pipeline::adapters::{FilterPipe, InspectPipe, MapPipe};
-use crate::pipeline::adapters_try::{TryMapPipe, TryMapRefPipe};
+use crate::pipeline::adapters::{FilterPipe, FlattenPipe, InspectPipe, MapPipe};
+use crate::pipeline::adapters_try::{ByRef, TryMapPipe};
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::config::STAGE_CONFIG;
 use crate::pipeline::pipe::Pipe;
+use crate::pipeline::rate_limit::RateLimiter;
 use crate::pipeline::retry::{ErrorAction, ErrorContext, RetryPolicy};
 
 pub struct Chain<A, B, M> {
@@ -33,12 +34,15 @@ impl<A, B, M> Chain<A, B, M> {
     }
 }
 
-impl<A, F, M> Chain<A, TryMapPipe<F>, M> {
+/// Options for the last stage, when it is a `try_map` or `try_map_ref`.
+impl<A, F, K, M> Chain<A, TryMapPipe<F, K>, M> {
+    /// See [`TryMapPipe::with_retry`].
     pub fn with_retry(mut self, policy: RetryPolicy) -> Self {
         self.b = self.b.with_retry(policy);
         self
     }
 
+    /// See [`TryMapPipe::on_error`].
     pub fn on_error<H>(mut self, handler: H) -> Self
     where
         H: for<'a> Fn(ErrorContext<'a>) -> ErrorAction + Send + Sync + 'static,
@@ -46,19 +50,16 @@ impl<A, F, M> Chain<A, TryMapPipe<F>, M> {
         self.b = self.b.on_error(handler);
         self
     }
-}
 
-impl<A, F, M> Chain<A, TryMapRefPipe<F>, M> {
-    pub fn with_retry(mut self, policy: RetryPolicy) -> Self {
-        self.b = self.b.with_retry(policy);
+    /// See [`TryMapPipe::with_rate_limit`].
+    pub fn with_rate_limit(mut self, limiter: RateLimiter) -> Self {
+        self.b = self.b.with_rate_limit(limiter);
         self
     }
 
-    pub fn on_error<H>(mut self, handler: H) -> Self
-    where
-        H: for<'a> Fn(ErrorContext<'a>) -> ErrorAction + Send + Sync + 'static,
-    {
-        self.b = self.b.on_error(handler);
+    /// See [`TryMapPipe::ordered`].
+    pub fn ordered(mut self) -> Self {
+        self.b = self.b.ordered();
         self
     }
 }
@@ -182,6 +183,17 @@ where
         Chain::new(self, InspectPipe(f))
     }
 
+    /// Send the elements of each item one by one, such as the contents of a
+    /// batch.
+    fn flatten(self) -> Chain<Self, FlattenPipe, O>
+    where
+        O: IntoIterator,
+        O::Item: Send + 'static,
+        Self: Send + Sync,
+    {
+        Chain::new(self, FlattenPipe)
+    }
+
     /// Fallible async map. `f` takes each item by value; it is cloned only when
     /// another attempt may follow, so never without a retry policy.
     fn try_map<N, F, Fut>(self, stage: &'static str, f: F) -> Chain<Self, TryMapPipe<F>, O>
@@ -198,7 +210,11 @@ where
     /// Like `try_map`, but `f` receives an `Arc` of the item: attempts share it
     /// and it does not need to be `Clone`. The future can keep the `Arc`, so
     /// the item can be used across `.await`.
-    fn try_map_ref<N, F, Fut>(self, stage: &'static str, f: F) -> Chain<Self, TryMapRefPipe<F>, O>
+    fn try_map_ref<N, F, Fut>(
+        self,
+        stage: &'static str,
+        f: F,
+    ) -> Chain<Self, TryMapPipe<F, ByRef>, O>
     where
         N: Send + 'static,
         O: Send + Sync + 'static,
@@ -206,7 +222,7 @@ where
         Fut: Future<Output = Result<N>> + Send + 'static,
         Self: Send + Sync,
     {
-        Chain::new(self, TryMapRefPipe::new(stage, f))
+        Chain::new(self, TryMapPipe::by_ref(stage, f))
     }
 }
 

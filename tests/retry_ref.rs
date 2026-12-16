@@ -10,8 +10,8 @@ use ragpipe::pipeline::chain::PipeExt;
 use ragpipe::pipeline::pipe::Pipe;
 use ragpipe::pipeline::retry::RetryPolicy;
 use ragpipe::pipeline::runtime::Runtime;
-use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Notify;
+use tokio::sync::mpsc::{Receiver, Sender};
 mod common;
 use common::CollectSink;
 

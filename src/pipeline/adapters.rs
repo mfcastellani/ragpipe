@@ -103,3 +103,36 @@ where
         Ok(())
     }
 }
+
+/// Sends the elements of each input one by one.
+pub struct FlattenPipe;
+
+#[async_trait]
+impl<I> Pipe<I, I::Item> for FlattenPipe
+where
+    I: IntoIterator + Send + 'static,
+    I::IntoIter: Send,
+    I::Item: Send + 'static,
+{
+    fn stage_name(&self) -> &'static str {
+        "flatten"
+    }
+
+    async fn process(
+        &self,
+        mut input: Receiver<I>,
+        output: Sender<I::Item>,
+        _buffer: usize,
+        cancel: CancelToken,
+    ) -> Result<()> {
+        let name = "flatten";
+        while let Some(items) = stage::recv(&mut input, &cancel, name).await {
+            for item in items {
+                if !stage::send(&output, item, &cancel, name).await {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+}

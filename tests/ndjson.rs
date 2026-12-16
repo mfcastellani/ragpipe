@@ -8,7 +8,7 @@ use ragpipe::ndjson::{LineAction, NdjsonDecoder};
 use ragpipe::pipeline::runtime::Runtime;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::time::{timeout, Duration};
+use tokio::time::{Duration, timeout};
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct Row {
