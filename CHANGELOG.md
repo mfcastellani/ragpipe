@@ -1,20 +1,39 @@
 # Changelog
 
-## 0.2.1
+## 0.2.0 (unreleased)
 
-- Added `Runtime::spawn_sink()`: launches a pipeline whose final stage outputs `()`, draining the terminal channel internally so callers don't need to manually drain a `Receiver<()>`.
-- Added `Runtime::buffer_stage(stage, size)`: overrides the intermediate channel buffer for a specific named stage without changing the global default.
-- Added `Runtime::concurrency_stage(stage, workers)`: enables a pool of concurrent async workers for `try_map` and `try_map_ref` stages. Output ordering is not preserved when `workers > 1`. Has no effect on `map`, `filter`, `inspect`, or custom `Pipe` implementations.
-- `TryMapPipe<F>` and `TryMapRefPipe<F>` now store the user function behind `Arc<F>`, enabling cheap cloning for concurrent worker pools (no `F: Clone` bound required).
-- Per-stage configuration is propagated via a `tokio::task_local!` set by `Runtime::spawn`/`spawn_sink`, preserving the existing `Pipe` trait signature.
+### Changed (breaking)
 
-## 0.2.0
-- Retry policy contract clarified: `RetryPolicy::new(max_attempts)` now retries nothing by default unless `retry_if(...)` is configured.
-- Added `RetryPolicy::none()` and `RetryPolicy::retry_none()` helpers for explicit no-retry configuration.
-- `retry(policy)` alias kept but deprecated in favor of `with_retry(policy)`.
-- `on_error(ErrorAction::Skip)` now drops only the current item and continues the stream.
-- Documentation expanded with API contracts for backpressure, cancellation, retries, and downstream-close behavior.
-- Added feature-gated `tracing` spans/events for stage execution, retries, cancellation, and downstream-close observability.
+- A cancelled pipeline now resolves to `Err(Error::Cancelled)` instead of `Ok(())`.
+- `chunk::tokens::TokenChunker` is now `chunk::bytes::ByteChunker`, since it counts bytes. It never splits a UTF-8 character and treats inputs as one continuous stream; `per_message()` restores per-input chunking.
+- `FsSource` streams the file in pieces instead of emitting it as a single message. Empty files produce no messages.
+- `try_map_ref` closures receive `Arc<T>` instead of `&T`, so the item can be used across `.await`.
+- When a stage fails, stages after it finish the items they already received instead of being cancelled. The user's `CancelToken` is no longer triggered by failures.
+- Each stage runs on its own Tokio task, so the left side of a `Chain` must be `'static`.
+- Sources no longer run when `tx` is dropped without sending the `()` trigger.
+- `RetryPolicy::new(max_attempts)` retries nothing unless `retry_if(...)` is configured.
+- Minimum supported Rust version is 1.85.
+- `tokio` is no longer pulled in with the `full` and `test-util` features.
+
+### Added
+
+- `Runtime::spawn_sink()`, `Runtime::buffer_stage()` and `Runtime::concurrency_stage()`.
+- `Error::external`, `Error::downcast_ref`, `Error::is_cancelled`.
+- `RetryPolicy::retry_after` for server-provided delays; `RetryPolicy::none()` and `retry_none()`.
+- `on_invalid_line` for `NdjsonDecoder` and `NdjsonSource`, to skip malformed or oversized lines.
+- `CancelToken::run_until_cancelled` and `CancelToken::child_token`.
+- `FsSource::read_chunk_bytes`.
+- Feature-gated `tracing` spans/events for stage execution, retries, cancellation and downstream close.
+
+### Fixed
+
+- Cancellation could be lost, hanging the pipeline, if it raced with a stage starting to wait for it.
+- Cancellation hung when the pipeline output was not being drained, and waited for `try_map` calls in flight.
+- Stages shared one task, so CPU-bound stages never ran in parallel.
+- Retry jitter was identical for every item, so workers retried in lockstep.
+- A panic in one concurrent worker did not stop the others.
+- Buffer and chunk sizes of 0 caused panics.
+- `on_error(ErrorAction::Skip)` drops only the current item and continues the stream.
 
 ## 0.1.0-alpha2
 - Added support for custom error handling and retry mechanisms.

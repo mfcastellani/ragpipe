@@ -1,9 +1,12 @@
+use std::time::Instant;
+
 use async_trait::async_trait;
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use crate::error::Result;
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::pipe::Pipe;
+use crate::pipeline::stage;
 
 /// map: O -> N
 pub struct MapPipe<F>(pub F);
@@ -26,25 +29,13 @@ where
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        #[cfg(feature = "tracing")]
-        let stage = self.stage_name();
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    #[cfg(feature = "tracing")]
-                    tracing::event!(tracing::Level::DEBUG, event = "ragpipe.cancelled", stage = stage, where_ = "recv", "ragpipe.cancelled");
-                    break
-                },
-                msg = input.recv() => {
-                    let Some(v) = msg else { break; };
-                    if output.send((self.0)(v)).await.is_err() {
-                        #[cfg(feature = "tracing")]
-                        tracing::event!(tracing::Level::INFO, event = "ragpipe.downstream.closed", stage = stage, "ragpipe.downstream.closed");
-                        break;
-                    }
-                }
+        let name = self.stage_name();
+        while let Some(v) = stage::recv(&mut input, &cancel, name).await {
+            let started = Instant::now();
+            if !stage::send(&output, (self.0)(v), &cancel, name).await {
+                break;
             }
+            stage::yield_if_slow(started).await;
         }
         Ok(())
     }
@@ -69,25 +60,13 @@ where
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        #[cfg(feature = "tracing")]
-        let stage = self.stage_name();
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    #[cfg(feature = "tracing")]
-                    tracing::event!(tracing::Level::DEBUG, event = "ragpipe.cancelled", stage = stage, where_ = "recv", "ragpipe.cancelled");
-                    break
-                },
-                msg = input.recv() => {
-                    let Some(v) = msg else { break; };
-                    if (self.0)(&v) && output.send(v).await.is_err() {
-                        #[cfg(feature = "tracing")]
-                        tracing::event!(tracing::Level::INFO, event = "ragpipe.downstream.closed", stage = stage, "ragpipe.downstream.closed");
-                        break;
-                    }
-                }
+        let name = self.stage_name();
+        while let Some(v) = stage::recv(&mut input, &cancel, name).await {
+            let started = Instant::now();
+            if (self.0)(&v) && !stage::send(&output, v, &cancel, name).await {
+                break;
             }
+            stage::yield_if_slow(started).await;
         }
         Ok(())
     }
@@ -112,26 +91,14 @@ where
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        #[cfg(feature = "tracing")]
-        let stage = self.stage_name();
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    #[cfg(feature = "tracing")]
-                    tracing::event!(tracing::Level::DEBUG, event = "ragpipe.cancelled", stage = stage, where_ = "recv", "ragpipe.cancelled");
-                    break
-                },
-                msg = input.recv() => {
-                    let Some(v) = msg else { break; };
-                    (self.0)(&v);
-                    if output.send(v).await.is_err() {
-                        #[cfg(feature = "tracing")]
-                        tracing::event!(tracing::Level::INFO, event = "ragpipe.downstream.closed", stage = stage, "ragpipe.downstream.closed");
-                        break;
-                    }
-                }
+        let name = self.stage_name();
+        while let Some(v) = stage::recv(&mut input, &cancel, name).await {
+            let started = Instant::now();
+            (self.0)(&v);
+            if !stage::send(&output, v, &cancel, name).await {
+                break;
             }
+            stage::yield_if_slow(started).await;
         }
         Ok(())
     }

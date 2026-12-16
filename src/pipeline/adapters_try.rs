@@ -1,65 +1,34 @@
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 use crate::error::{Error, Result};
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::config::STAGE_CONFIG;
 use crate::pipeline::pipe::Pipe;
 use crate::pipeline::retry::{ErrorAction, ErrorContext, ErrorHandler, RetryPolicy};
+use crate::pipeline::stage;
 
 pub struct TryMapPipe<F> {
-    stage: &'static str,
     f: Arc<F>,
-    retry_policy: RetryPolicy,
-    error_handler: Option<ErrorHandler>,
+    settings: Settings,
 }
 
 pub struct TryMapRefPipe<F> {
-    stage: &'static str,
     f: Arc<F>,
-    retry_policy: RetryPolicy,
-    error_handler: Option<ErrorHandler>,
-}
-
-// Manual Clone impls so we don't require F: Clone (Arc<F> is always Clone).
-impl<F> Clone for TryMapPipe<F> {
-    fn clone(&self) -> Self {
-        Self {
-            stage: self.stage,
-            f: Arc::clone(&self.f),
-            retry_policy: self.retry_policy.clone(),
-            error_handler: self.error_handler.clone(),
-        }
-    }
-}
-
-impl<F> Clone for TryMapRefPipe<F> {
-    fn clone(&self) -> Self {
-        Self {
-            stage: self.stage,
-            f: Arc::clone(&self.f),
-            retry_policy: self.retry_policy.clone(),
-            error_handler: self.error_handler.clone(),
-        }
-    }
-}
-
-enum RunResult<O> {
-    Emit(O),
-    Skip,
-    Stop,
+    settings: Settings,
 }
 
 impl<F> TryMapPipe<F> {
     pub fn new(stage: &'static str, f: F) -> Self {
         Self {
-            stage,
             f: Arc::new(f),
-            retry_policy: RetryPolicy::new(1),
-            error_handler: None,
+            settings: Settings::new(stage),
         }
     }
 
@@ -68,7 +37,7 @@ impl<F> TryMapPipe<F> {
     /// `RetryPolicy::new(max_attempts)` does not retry by default until
     /// `retry_if(...)` is configured.
     pub fn with_retry(mut self, policy: RetryPolicy) -> Self {
-        self.retry_policy = policy;
+        self.settings.retry_policy = policy;
         self
     }
 
@@ -80,7 +49,7 @@ impl<F> TryMapPipe<F> {
     where
         H: for<'a> Fn(ErrorContext<'a>) -> ErrorAction + Send + Sync + 'static,
     {
-        self.error_handler = Some(ErrorHandler::new(handler));
+        self.settings.error_handler = Some(ErrorHandler::new(handler));
         self
     }
 }
@@ -88,10 +57,8 @@ impl<F> TryMapPipe<F> {
 impl<F> TryMapRefPipe<F> {
     pub fn new(stage: &'static str, f: F) -> Self {
         Self {
-            stage,
             f: Arc::new(f),
-            retry_policy: RetryPolicy::new(1),
-            error_handler: None,
+            settings: Settings::new(stage),
         }
     }
 
@@ -100,7 +67,7 @@ impl<F> TryMapRefPipe<F> {
     /// `RetryPolicy::new(max_attempts)` does not retry by default until
     /// `retry_if(...)` is configured.
     pub fn with_retry(mut self, policy: RetryPolicy) -> Self {
-        self.retry_policy = policy;
+        self.settings.retry_policy = policy;
         self
     }
 
@@ -112,7 +79,7 @@ impl<F> TryMapRefPipe<F> {
     where
         H: for<'a> Fn(ErrorContext<'a>) -> ErrorAction + Send + Sync + 'static,
     {
-        self.error_handler = Some(ErrorHandler::new(handler));
+        self.settings.error_handler = Some(ErrorHandler::new(handler));
         self
     }
 }
@@ -126,7 +93,7 @@ where
     Fut: Future<Output = Result<O>> + Send + 'static,
 {
     fn stage_name(&self) -> &'static str {
-        self.stage
+        self.settings.stage
     }
 
     async fn process(
@@ -136,28 +103,30 @@ where
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let concurrency = STAGE_CONFIG
-            .try_with(|cfg| cfg.concurrency_for(self.stage))
-            .unwrap_or(1);
-
-        if concurrency <= 1 {
-            return self.process_single(input, output, cancel).await;
-        }
-        self.process_concurrent(input, output, cancel, concurrency)
-            .await
+        let f = Arc::clone(&self.f);
+        // The final attempt can take the item instead of cloning it.
+        let call = move |item: &mut Option<I>, last_attempt: bool| {
+            let item = if last_attempt {
+                item.take()
+            } else {
+                item.clone()
+            };
+            f(item.expect("item is only taken by the last attempt"))
+        };
+        run_stage(&self.settings, input, output, cancel, Some, call).await
     }
 }
 
 #[async_trait]
 impl<I, O, F, Fut> Pipe<I, O> for TryMapRefPipe<F>
 where
-    I: Send + 'static,
+    I: Send + Sync + 'static,
     O: Send + 'static,
-    F: Fn(&I) -> Fut + Send + Sync + 'static,
+    F: Fn(Arc<I>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<O>> + Send + 'static,
 {
     fn stage_name(&self) -> &'static str {
-        self.stage
+        self.settings.stage
     }
 
     async fn process(
@@ -167,516 +136,255 @@ where
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let concurrency = STAGE_CONFIG
-            .try_with(|cfg| cfg.concurrency_for(self.stage))
-            .unwrap_or(1);
-
-        if concurrency <= 1 {
-            return self.process_single(input, output, cancel).await;
-        }
-        self.process_concurrent(input, output, cancel, concurrency)
-            .await
+        let f = Arc::clone(&self.f);
+        let call = move |item: &mut Arc<I>, _last_attempt: bool| f(Arc::clone(item));
+        run_stage(&self.settings, input, output, cancel, Arc::new, call).await
     }
 }
 
-// ── TryMapPipe helpers ──────────────────────────────────────────────────────
+// ── Shared implementation ───────────────────────────────────────────────────
 
-impl<F> TryMapPipe<F> {
-    async fn process_single<I, O, Fut>(
-        &self,
-        mut input: Receiver<I>,
-        output: Sender<O>,
-        cancel: CancelToken,
-    ) -> Result<()>
-    where
-        I: Clone,
-        F: Fn(I) -> Fut,
-        Fut: Future<Output = Result<O>>,
-    {
+#[derive(Clone)]
+struct Settings {
+    stage: &'static str,
+    retry_policy: RetryPolicy,
+    error_handler: Option<ErrorHandler>,
+}
+
+impl Settings {
+    fn new(stage: &'static str) -> Self {
+        Self {
+            stage,
+            retry_policy: RetryPolicy::none(),
+            error_handler: None,
+        }
+    }
+}
+
+enum RunResult<O> {
+    Emit(O),
+    Skip,
+    Stop,
+}
+
+/// Process `input` with as many workers as the runtime configured.
+///
+/// `hold` wraps an item in whatever `call` needs to make several attempts.
+async fn run_stage<I, H, O, C, Fut>(
+    settings: &Settings,
+    input: Receiver<I>,
+    output: Sender<O>,
+    cancel: CancelToken,
+    hold: fn(I) -> H,
+    call: C,
+) -> Result<()>
+where
+    I: Send + 'static,
+    H: Send + 'static,
+    O: Send + 'static,
+    C: Fn(&mut H, bool) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<O>> + Send + 'static,
+{
+    let workers = STAGE_CONFIG
+        .try_with(|cfg| cfg.concurrency_for(settings.stage))
+        .unwrap_or(1);
+
+    let worker = Arc::new(Worker {
+        settings: settings.clone(),
+        input: Mutex::new(input),
+        output,
+        cancel,
+        hold,
+        call,
+    });
+
+    if workers <= 1 {
+        return worker.run().await;
+    }
+
+    let mut set = JoinSet::new();
+    for _ in 0..workers {
+        let worker = Arc::clone(&worker);
+        let task = async move { worker.run().await };
         #[cfg(feature = "tracing")]
-        let stage = self.stage;
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    #[cfg(feature = "tracing")]
-                    tracing::event!(tracing::Level::DEBUG, event = "ragpipe.cancelled", stage = stage, where_ = "recv", "ragpipe.cancelled");
-                    break
-                },
-                msg = input.recv() => {
-                    let Some(item) = msg else { break; };
-                    let value = match self.run_with_retry(item, cancel.clone()).await? {
-                        RunResult::Emit(v) => v,
-                        RunResult::Skip => continue,
-                        RunResult::Stop => break,
-                    };
-
-                    if output.send(value).await.is_err() {
-                        #[cfg(feature = "tracing")]
-                        tracing::event!(tracing::Level::INFO, event = "ragpipe.downstream.closed", stage = stage, "ragpipe.downstream.closed");
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(())
+        let task = tracing::Instrument::in_current_span(task);
+        set.spawn(task);
     }
+    // Workers now hold the only references to the channels.
+    drop(worker);
 
-    async fn process_concurrent<I, O, Fut>(
-        &self,
-        input: Receiver<I>,
-        output: Sender<O>,
-        cancel: CancelToken,
-        workers: usize,
-    ) -> Result<()>
-    where
-        I: Clone + Send + 'static,
-        O: Send + 'static,
-        F: Fn(I) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<O>> + Send + 'static,
-    {
-        let input = Arc::new(tokio::sync::Mutex::new(input));
-        let mut set = tokio::task::JoinSet::new();
-
-        for _ in 0..workers {
-            let input = input.clone();
-            let output = output.clone();
-            let cancel = cancel.clone();
-            let pipe = self.clone();
-
-            set.spawn(async move {
-                loop {
-                    let item = {
-                        let mut rx = tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            g = input.lock() => g,
-                        };
-                        tokio::select! {
-                            _ = cancel.cancelled() => None,
-                            msg = rx.recv() => msg,
-                        }
-                        // MutexGuard dropped here
-                    };
-
-                    match item {
-                        None => break,
-                        Some(v) => match pipe.run_with_retry(v, cancel.clone()).await? {
-                            RunResult::Emit(out) => {
-                                if output.send(out).await.is_err() {
-                                    break;
-                                }
-                            }
-                            RunResult::Skip => continue,
-                            RunResult::Stop => break,
-                        },
-                    }
-                }
-                Ok::<(), Error>(())
-            });
-        }
-
-        collect_workers(set, &cancel).await
-    }
-
-    async fn run_with_retry<I, O, Fut>(&self, item: I, cancel: CancelToken) -> Result<RunResult<O>>
-    where
-        I: Clone,
-        F: Fn(I) -> Fut,
-        Fut: Future<Output = Result<O>>,
-    {
-        let max_attempts = self.retry_policy.max_attempts();
-        let mut attempt = 1u32;
-
-        loop {
-            if cancel.is_cancelled() {
-                #[cfg(feature = "tracing")]
-                tracing::event!(
-                    tracing::Level::DEBUG,
-                    event = "ragpipe.cancelled",
-                    stage = self.stage,
-                    where_ = "attempt",
-                    "ragpipe.cancelled"
-                );
-                return Ok(RunResult::Stop);
-            }
-            let current_item = item.clone();
-
-            match (self.f)(current_item).await {
-                Ok(value) => return Ok(RunResult::Emit(value)),
-
-                Err(error) => {
-                    let mut error_slot = Some(error);
-
-                    // Build context before moving error.
-                    let ctx = ErrorContext {
-                        stage: self.stage,
-                        attempt,
-                        max_attempts,
-                        error: error_slot
-                            .as_ref()
-                            .expect("error must be available for context"),
-                    };
-                    let retryable = self.retry_policy.is_retryable(ctx.error);
-
-                    #[cfg(feature = "tracing")]
-                    tracing::event!(
-                        tracing::Level::WARN,
-                        event = "ragpipe.retry.attempt_failed",
-                        stage = self.stage,
-                        attempt = attempt,
-                        max_attempts = max_attempts,
-                        retryable = retryable,
-                        error = %ctx.error,
-                        "ragpipe.retry.attempt_failed"
-                    );
-
-                    // Default action: retry when retryable, otherwise fail with original error.
-                    let action = if let Some(handler) = &self.error_handler {
-                        handler.call(ctx)
-                    } else if retryable {
-                        ErrorAction::Retry
-                    } else {
-                        ErrorAction::Fail(
-                            error_slot
-                                .take()
-                                .expect("error must be available for fail action"),
-                        )
-                    };
-                    let action_name = match &action {
-                        ErrorAction::Retry => "retry",
-                        ErrorAction::Skip => "skip",
-                        ErrorAction::Fail(_) => "fail",
-                    };
-                    if self.error_handler.is_some()
-                        && ((retryable && action_name != "retry")
-                            || (!retryable && action_name != "fail"))
-                    {
-                        #[cfg(feature = "tracing")]
-                        tracing::event!(
-                            tracing::Level::DEBUG,
-                            event = "ragpipe.error_handler.action",
-                            stage = self.stage,
-                            attempt = attempt,
-                            action = action_name,
-                            "ragpipe.error_handler.action"
-                        );
-                    }
-
-                    match action {
-                        ErrorAction::Retry => {
-                            if attempt >= max_attempts {
-                                #[cfg(feature = "tracing")]
-                                tracing::event!(
-                                    tracing::Level::ERROR,
-                                    event = "ragpipe.retry.exhausted",
-                                    stage = self.stage,
-                                    attempts = max_attempts,
-                                    error = %error_slot
-                                        .as_ref()
-                                        .expect("error must be available for retry exhaustion"),
-                                    "ragpipe.retry.exhausted"
-                                );
-                                return Err(Error::retry_exhausted(
-                                    self.stage,
-                                    max_attempts,
-                                    error_slot
-                                        .take()
-                                        .expect("error must be available for retry exhaustion"),
-                                ));
-                            }
-
-                            let delay = self.retry_policy.backoff_delay(attempt);
-                            if !delay.is_zero() {
-                                #[cfg(feature = "tracing")]
-                                tracing::event!(
-                                    tracing::Level::WARN,
-                                    event = "ragpipe.retry.sleep",
-                                    stage = self.stage,
-                                    attempt = attempt,
-                                    delay_ms = delay.as_millis() as u64,
-                                    "ragpipe.retry.sleep"
-                                );
-                                tokio::select! {
-                                    _ = cancel.cancelled() => {
-                                        #[cfg(feature = "tracing")]
-                                        tracing::event!(tracing::Level::DEBUG, event = "ragpipe.cancelled", stage = self.stage, where_ = "backoff", "ragpipe.cancelled");
-                                        return Ok(RunResult::Stop)
-                                    },
-                                    _ = tokio::time::sleep(delay) => {}
-                                }
-                            }
-
-                            attempt += 1;
-                        }
-                        ErrorAction::Skip => return Ok(RunResult::Skip),
-                        ErrorAction::Fail(mapped) => {
-                            return Err(Error::stage_source(self.stage, mapped))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ── TryMapRefPipe helpers ───────────────────────────────────────────────────
-
-impl<F> TryMapRefPipe<F> {
-    async fn process_single<I, O, Fut>(
-        &self,
-        mut input: Receiver<I>,
-        output: Sender<O>,
-        cancel: CancelToken,
-    ) -> Result<()>
-    where
-        F: Fn(&I) -> Fut,
-        Fut: Future<Output = Result<O>>,
-    {
-        #[cfg(feature = "tracing")]
-        let stage = self.stage;
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    #[cfg(feature = "tracing")]
-                    tracing::event!(tracing::Level::DEBUG, event = "ragpipe.cancelled", stage = stage, where_ = "recv", "ragpipe.cancelled");
-                    break
-                },
-                msg = input.recv() => {
-                    let Some(item) = msg else { break; };
-                    let value = match self.run_with_retry(item, cancel.clone()).await? {
-                        RunResult::Emit(v) => v,
-                        RunResult::Skip => continue,
-                        RunResult::Stop => break,
-                    };
-
-                    if output.send(value).await.is_err() {
-                        #[cfg(feature = "tracing")]
-                        tracing::event!(tracing::Level::INFO, event = "ragpipe.downstream.closed", stage = stage, "ragpipe.downstream.closed");
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn process_concurrent<I, O, Fut>(
-        &self,
-        input: Receiver<I>,
-        output: Sender<O>,
-        cancel: CancelToken,
-        workers: usize,
-    ) -> Result<()>
-    where
-        I: Send + 'static,
-        O: Send + 'static,
-        F: Fn(&I) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<O>> + Send + 'static,
-    {
-        let input = Arc::new(tokio::sync::Mutex::new(input));
-        let mut set = tokio::task::JoinSet::new();
-
-        for _ in 0..workers {
-            let input = input.clone();
-            let output = output.clone();
-            let cancel = cancel.clone();
-            let pipe = self.clone();
-
-            set.spawn(async move {
-                loop {
-                    let item = {
-                        let mut rx = tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            g = input.lock() => g,
-                        };
-                        tokio::select! {
-                            _ = cancel.cancelled() => None,
-                            msg = rx.recv() => msg,
-                        }
-                        // MutexGuard dropped here
-                    };
-
-                    match item {
-                        None => break,
-                        Some(v) => match pipe.run_with_retry(v, cancel.clone()).await? {
-                            RunResult::Emit(out) => {
-                                if output.send(out).await.is_err() {
-                                    break;
-                                }
-                            }
-                            RunResult::Skip => continue,
-                            RunResult::Stop => break,
-                        },
-                    }
-                }
-                Ok::<(), Error>(())
-            });
-        }
-
-        collect_workers(set, &cancel).await
-    }
-
-    async fn run_with_retry<I, O, Fut>(&self, item: I, cancel: CancelToken) -> Result<RunResult<O>>
-    where
-        F: Fn(&I) -> Fut,
-        Fut: Future<Output = Result<O>>,
-    {
-        let max_attempts = self.retry_policy.max_attempts();
-        let mut attempt = 1u32;
-
-        loop {
-            if cancel.is_cancelled() {
-                #[cfg(feature = "tracing")]
-                tracing::event!(
-                    tracing::Level::DEBUG,
-                    event = "ragpipe.cancelled",
-                    stage = self.stage,
-                    where_ = "attempt",
-                    "ragpipe.cancelled"
-                );
-                return Ok(RunResult::Stop);
-            }
-            match (self.f)(&item).await {
-                Ok(value) => return Ok(RunResult::Emit(value)),
-
-                Err(error) => {
-                    let mut error_slot = Some(error);
-
-                    let ctx = ErrorContext {
-                        stage: self.stage,
-                        attempt,
-                        max_attempts,
-                        error: error_slot
-                            .as_ref()
-                            .expect("error must be available for context"),
-                    };
-                    let retryable = self.retry_policy.is_retryable(ctx.error);
-
-                    #[cfg(feature = "tracing")]
-                    tracing::event!(
-                        tracing::Level::WARN,
-                        event = "ragpipe.retry.attempt_failed",
-                        stage = self.stage,
-                        attempt = attempt,
-                        max_attempts = max_attempts,
-                        retryable = retryable,
-                        error = %ctx.error,
-                        "ragpipe.retry.attempt_failed"
-                    );
-
-                    let action = if let Some(handler) = &self.error_handler {
-                        handler.call(ctx)
-                    } else if retryable {
-                        ErrorAction::Retry
-                    } else {
-                        ErrorAction::Fail(
-                            error_slot
-                                .take()
-                                .expect("error must be available for fail action"),
-                        )
-                    };
-                    let action_name = match &action {
-                        ErrorAction::Retry => "retry",
-                        ErrorAction::Skip => "skip",
-                        ErrorAction::Fail(_) => "fail",
-                    };
-                    if self.error_handler.is_some()
-                        && ((retryable && action_name != "retry")
-                            || (!retryable && action_name != "fail"))
-                    {
-                        #[cfg(feature = "tracing")]
-                        tracing::event!(
-                            tracing::Level::DEBUG,
-                            event = "ragpipe.error_handler.action",
-                            stage = self.stage,
-                            attempt = attempt,
-                            action = action_name,
-                            "ragpipe.error_handler.action"
-                        );
-                    }
-
-                    match action {
-                        ErrorAction::Retry => {
-                            if attempt >= max_attempts {
-                                #[cfg(feature = "tracing")]
-                                tracing::event!(
-                                    tracing::Level::ERROR,
-                                    event = "ragpipe.retry.exhausted",
-                                    stage = self.stage,
-                                    attempts = max_attempts,
-                                    error = %error_slot
-                                        .as_ref()
-                                        .expect("error must be available for retry exhaustion"),
-                                    "ragpipe.retry.exhausted"
-                                );
-                                return Err(Error::retry_exhausted(
-                                    self.stage,
-                                    max_attempts,
-                                    error_slot
-                                        .take()
-                                        .expect("error must be available for retry exhaustion"),
-                                ));
-                            }
-
-                            let delay = self.retry_policy.backoff_delay(attempt);
-                            if !delay.is_zero() {
-                                #[cfg(feature = "tracing")]
-                                tracing::event!(
-                                    tracing::Level::WARN,
-                                    event = "ragpipe.retry.sleep",
-                                    stage = self.stage,
-                                    attempt = attempt,
-                                    delay_ms = delay.as_millis() as u64,
-                                    "ragpipe.retry.sleep"
-                                );
-                                tokio::select! {
-                                    _ = cancel.cancelled() => {
-                                        #[cfg(feature = "tracing")]
-                                        tracing::event!(tracing::Level::DEBUG, event = "ragpipe.cancelled", stage = self.stage, where_ = "backoff", "ragpipe.cancelled");
-                                        return Ok(RunResult::Stop)
-                                    },
-                                    _ = tokio::time::sleep(delay) => {}
-                                }
-                            }
-
-                            attempt += 1;
-                        }
-                        ErrorAction::Skip => return Ok(RunResult::Skip),
-                        ErrorAction::Fail(mapped) => {
-                            return Err(Error::stage_source(self.stage, mapped))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ── Shared worker-pool result collector ────────────────────────────────────
-
-async fn collect_workers(
-    mut set: tokio::task::JoinSet<Result<()>>,
-    cancel: &CancelToken,
-) -> Result<()> {
-    let mut result: Result<()> = Ok(());
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if result.is_ok() {
-                    result = Err(e);
-                }
-                cancel.cancel();
-                set.abort_all();
-            }
-            Err(e) if e.is_cancelled() => {} // aborted by us
-            Err(e) => {
-                if result.is_ok() {
-                    result = Err(Error::Join(e));
-                }
-            }
+    // On the first failure (error or panic) stop the others right away: work
+    // they would still do, such as paid API calls, is wasted.
+    let mut result = Ok(());
+    while let Some(joined) = set.join_next().await {
+        let outcome = match joined {
+            Err(e) if e.is_cancelled() => Ok(()), // aborted below
+            joined => joined.map_err(Error::Join).and_then(|r| r),
+        };
+        if outcome.is_err() && result.is_ok() {
+            result = outcome;
+            set.abort_all();
         }
     }
     result
+}
+
+struct Worker<I, H, O, C> {
+    settings: Settings,
+    input: Mutex<Receiver<I>>,
+    output: Sender<O>,
+    cancel: CancelToken,
+    hold: fn(I) -> H,
+    call: C,
+}
+
+impl<I, H, O, C, Fut> Worker<I, H, O, C>
+where
+    C: Fn(&mut H, bool) -> Fut,
+    Fut: Future<Output = Result<O>>,
+{
+    async fn run(&self) -> Result<()> {
+        let stage = self.settings.stage;
+        loop {
+            let next = self
+                .cancel
+                .run_until_cancelled(async { self.input.lock().await.recv().await })
+                .await;
+            let item = match next {
+                Some(Some(item)) => item,
+                Some(None) => return Ok(()),
+                None => {
+                    stage::log_cancelled(stage, "recv");
+                    return Ok(());
+                }
+            };
+
+            let started = Instant::now();
+            match self.run_item(item).await? {
+                RunResult::Emit(value) => {
+                    if !stage::send(&self.output, value, &self.cancel, stage).await {
+                        return Ok(());
+                    }
+                }
+                RunResult::Skip => {}
+                RunResult::Stop => return Ok(()),
+            }
+            stage::yield_if_slow(started).await;
+        }
+    }
+
+    async fn run_item(&self, item: I) -> Result<RunResult<O>> {
+        let Settings {
+            stage,
+            retry_policy,
+            error_handler,
+        } = &self.settings;
+        let stage = *stage;
+        let max_attempts = retry_policy.max_attempts();
+        let mut held = (self.hold)(item);
+        let mut attempt = 1u32;
+
+        loop {
+            let call = (self.call)(&mut held, attempt >= max_attempts);
+            let error = match self.cancel.run_until_cancelled(call).await {
+                Some(Ok(value)) => return Ok(RunResult::Emit(value)),
+                Some(Err(error)) => error,
+                None => {
+                    stage::log_cancelled(stage, "attempt");
+                    return Ok(RunResult::Stop);
+                }
+            };
+            let retryable = retry_policy.is_retryable(&error);
+
+            #[cfg(feature = "tracing")]
+            tracing::event!(
+                tracing::Level::WARN,
+                event = "ragpipe.retry.attempt_failed",
+                stage = stage,
+                attempt = attempt,
+                max_attempts = max_attempts,
+                retryable = retryable,
+                error = %error,
+                "ragpipe.retry.attempt_failed"
+            );
+
+            let retry = match error_handler {
+                Some(handler) => {
+                    let action = handler.call(ErrorContext {
+                        stage,
+                        attempt,
+                        max_attempts,
+                        error: &error,
+                    });
+                    log_handler_action(stage, attempt, retryable, &action);
+                    match action {
+                        ErrorAction::Retry => true,
+                        ErrorAction::Skip => return Ok(RunResult::Skip),
+                        ErrorAction::Fail(mapped) => {
+                            return Err(Error::stage_source(stage, mapped))
+                        }
+                    }
+                }
+                None => retryable,
+            };
+            if !retry {
+                return Err(Error::stage_source(stage, error));
+            }
+
+            if attempt >= max_attempts {
+                #[cfg(feature = "tracing")]
+                tracing::event!(
+                    tracing::Level::ERROR,
+                    event = "ragpipe.retry.exhausted",
+                    stage = stage,
+                    attempts = max_attempts,
+                    error = %error,
+                    "ragpipe.retry.exhausted"
+                );
+                return Err(Error::retry_exhausted(stage, max_attempts, error));
+            }
+
+            let delay = retry_policy.delay_for(attempt, &error);
+            if !delay.is_zero() {
+                #[cfg(feature = "tracing")]
+                tracing::event!(
+                    tracing::Level::WARN,
+                    event = "ragpipe.retry.sleep",
+                    stage = stage,
+                    attempt = attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    "ragpipe.retry.sleep"
+                );
+                let sleep = tokio::time::sleep(delay);
+                if self.cancel.run_until_cancelled(sleep).await.is_none() {
+                    stage::log_cancelled(stage, "backoff");
+                    return Ok(RunResult::Stop);
+                }
+            }
+            attempt += 1;
+        }
+    }
+}
+
+/// Log when the handler decided differently from the retry policy.
+#[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+fn log_handler_action(stage: &'static str, attempt: u32, retryable: bool, action: &ErrorAction) {
+    #[cfg(feature = "tracing")]
+    {
+        let name = match action {
+            ErrorAction::Retry if retryable => return,
+            ErrorAction::Fail(_) if !retryable => return,
+            ErrorAction::Retry => "retry",
+            ErrorAction::Skip => "skip",
+            ErrorAction::Fail(_) => "fail",
+        };
+        tracing::event!(
+            tracing::Level::DEBUG,
+            event = "ragpipe.error_handler.action",
+            stage = stage,
+            attempt = attempt,
+            action = name,
+            "ragpipe.error_handler.action"
+        );
+    }
 }

@@ -18,6 +18,20 @@ pub enum Error {
     #[error("{0}")]
     Message(String),
 
+    /// The pipeline was cancelled before it was known to have finished.
+    ///
+    /// Returned by the `JoinHandle` from `Runtime::spawn` / `spawn_sink`.
+    /// Stages themselves return `Ok(())` when they observe cancellation.
+    #[error("pipeline cancelled")]
+    Cancelled,
+
+    /// An error from another crate (HTTP client, database driver, ...).
+    ///
+    /// Build it with [`Error::external`], inspect it with
+    /// [`Error::downcast_ref`].
+    #[error("{0}")]
+    External(#[source] Box<dyn std::error::Error + Send + Sync>),
+
     #[error("stage `{stage}` error: {source}")]
     Stage {
         stage: &'static str,
@@ -37,6 +51,30 @@ pub enum Error {
 impl Error {
     pub fn pipeline(context: &'static str) -> Self {
         Self::Pipeline { context }
+    }
+
+    /// Wrap an error from another crate, preserving its type and source chain.
+    pub fn external(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::External(error.into())
+    }
+
+    /// Whether the pipeline ended because it was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
+    /// Find an external error of type `E`, looking through stage and
+    /// retry-exhausted wrappers.
+    ///
+    /// Useful in `RetryPolicy::retry_if`, e.g. to retry a 429 but not a 400.
+    pub fn downcast_ref<E: std::error::Error + 'static>(&self) -> Option<&E> {
+        match self {
+            Self::External(error) => error.downcast_ref(),
+            Self::Stage { source, .. } | Self::RetryExhausted { source, .. } => {
+                source.downcast_ref()
+            }
+            _ => None,
+        }
     }
 
     /// Attach a simple message as the cause of a stage error.

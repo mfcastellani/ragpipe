@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use ragpipe::chunk::tokens::TokenChunker;
+use ragpipe::chunk::bytes::ByteChunker;
 use ragpipe::error::Result;
 use ragpipe::pipeline::chain::PipeExt;
 use ragpipe::pipeline::runtime::Runtime;
@@ -17,7 +17,7 @@ async fn chunker_empty_input() -> Result<()> {
     let input = Bytes::new();
     let pipe = VecSource::new(vec![input])
         .strict_downstream(true)
-        .pipe::<Bytes, _>(TokenChunker::new(4))
+        .pipe::<Bytes, _>(ByteChunker::new(4))
         .pipe::<(), _>(sink);
 
     let rt = Runtime::new().buffer(8);
@@ -44,7 +44,7 @@ async fn chunker_exact_multiple() -> Result<()> {
     let input = Bytes::from_static(b"abcdefgh");
     let pipe = VecSource::new(vec![input])
         .strict_downstream(true)
-        .pipe::<Bytes, _>(TokenChunker::new(4))
+        .pipe::<Bytes, _>(ByteChunker::new(4))
         .pipe::<(), _>(sink);
 
     let rt = Runtime::new().buffer(8);
@@ -73,7 +73,7 @@ async fn chunker_single_byte_size() -> Result<()> {
     let input = Bytes::from_static(b"abc");
     let pipe = VecSource::new(vec![input])
         .strict_downstream(true)
-        .pipe::<Bytes, _>(TokenChunker::new(1))
+        .pipe::<Bytes, _>(ByteChunker::new(1))
         .pipe::<(), _>(sink);
 
     let rt = Runtime::new().buffer(8);
@@ -103,7 +103,7 @@ async fn chunker_larger_than_input() -> Result<()> {
     let input = Bytes::from_static(b"small");
     let pipe = VecSource::new(vec![input])
         .strict_downstream(true)
-        .pipe::<Bytes, _>(TokenChunker::new(1024))
+        .pipe::<Bytes, _>(ByteChunker::new(1024))
         .pipe::<(), _>(sink);
 
     let rt = Runtime::new().buffer(8);
@@ -135,7 +135,7 @@ async fn chunker_multiple_inputs() -> Result<()> {
     ];
     let pipe = VecSource::new(inputs)
         .strict_downstream(true)
-        .pipe::<Bytes, _>(TokenChunker::new(2))
+        .pipe::<Bytes, _>(ByteChunker::new(2).per_message())
         .pipe::<(), _>(sink);
 
     let rt = Runtime::new().buffer(8);

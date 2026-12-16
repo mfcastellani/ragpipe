@@ -49,6 +49,9 @@ async fn cancel_during_retry_backoff_stops_without_advancing_time() -> Result<()
         "pipeline did not stop after cancellation"
     );
 
-    handle.await??;
+    assert!(matches!(
+        handle.await?,
+        Err(ragpipe::error::Error::Cancelled)
+    ));
     Ok(())
 }

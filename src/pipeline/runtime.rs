@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::config::{StageConfig, STAGE_CONFIG};
 use crate::pipeline::pipe::Pipe;
@@ -24,8 +25,9 @@ impl Runtime {
         }
     }
 
+    /// Default capacity of the channels between stages (minimum 1).
     pub fn buffer(mut self, buffer: usize) -> Self {
-        self.buffer = buffer;
+        self.buffer = buffer.max(1);
         self
     }
 
@@ -35,9 +37,11 @@ impl Runtime {
     /// tuning backpressure on slow or fast stages without affecting the global
     /// default.
     ///
-    /// Has no effect on unnamed stages (`"map"`, `"filter"`, `"inspect"`).
+    /// `map`, `filter` and `inspect` stages all share the names `"map"`,
+    /// `"filter"` and `"inspect"`, so an override for those applies to every one
+    /// of them. The minimum is 1.
     pub fn buffer_stage(mut self, stage: &'static str, buffer: usize) -> Self {
-        self.stage_buffers.insert(stage, buffer);
+        self.stage_buffers.insert(stage, buffer.max(1));
         self
     }
 
@@ -63,6 +67,16 @@ impl Runtime {
         }
     }
 
+    /// Spawn a pipeline, returning its input, output, cancel token and handle.
+    ///
+    /// The handle resolves to:
+    ///
+    /// - `Ok(())` if the pipeline ran to the end, or stopped because its output
+    ///   `Receiver` was dropped
+    /// - `Err(Error::Cancelled)` if it was cancelled through the token
+    /// - any other `Err` if a stage failed
+    ///
+    /// The output must be drained, otherwise backpressure stalls the pipeline.
     pub fn spawn<I, O, P>(
         &self,
         pipe: P,
@@ -77,33 +91,8 @@ impl Runtime {
         O: Send + 'static,
         P: Pipe<I, O> + Send + Sync + 'static,
     {
-        let (tx_in, rx_in) = mpsc::channel::<I>(self.buffer);
         let (tx_out, rx_out) = mpsc::channel::<O>(self.buffer);
-
-        let buffer = self.buffer;
-        let cancel = CancelToken::default();
-        let cancel_task = cancel.clone();
-        let config = self.make_config();
-
-        #[cfg(feature = "tracing")]
-        let handle = {
-            use tracing::Instrument;
-            let stage = pipe.stage_name();
-            let span = tracing::info_span!("ragpipe.stage", stage = stage, buffer = buffer);
-            tokio::spawn(
-                STAGE_CONFIG
-                    .scope(config, async move {
-                        pipe.process(rx_in, tx_out, buffer, cancel_task).await
-                    })
-                    .instrument(span),
-            )
-        };
-
-        #[cfg(not(feature = "tracing"))]
-        let handle = tokio::spawn(STAGE_CONFIG.scope(config, async move {
-            pipe.process(rx_in, tx_out, buffer, cancel_task).await
-        }));
-
+        let (tx_in, cancel, handle) = self.launch(pipe, tx_out, std::future::ready(()));
         (tx_in, rx_out, cancel, handle)
     }
 
@@ -147,39 +136,48 @@ impl Runtime {
         I: Send + 'static,
         P: Pipe<I, ()> + Send + Sync + 'static,
     {
-        let (tx_in, rx_in) = mpsc::channel::<I>(self.buffer);
         let (tx_out, mut rx_out) = mpsc::channel::<()>(self.buffer);
-        let config = self.make_config();
+        self.launch(pipe, tx_out, async move {
+            while rx_out.recv().await.is_some() {}
+        })
+    }
+
+    /// Run `pipe` on its own task, alongside `drain`.
+    fn launch<I, O, P>(
+        &self,
+        pipe: P,
+        tx_out: mpsc::Sender<O>,
+        drain: impl Future<Output = ()> + Send + 'static,
+    ) -> (mpsc::Sender<I>, CancelToken, JoinHandle<Result<()>>)
+    where
+        I: Send + 'static,
+        O: Send + 'static,
+        P: Pipe<I, O> + 'static,
+    {
+        let (tx_in, rx_in) = mpsc::channel::<I>(self.buffer);
+        let buffer = self.buffer;
         let cancel = CancelToken::default();
         let cancel_task = cancel.clone();
-        let buffer = self.buffer;
 
         #[cfg(feature = "tracing")]
-        let handle = {
-            use tracing::Instrument;
-            let stage = pipe.stage_name();
-            let span = tracing::info_span!("ragpipe.stage", stage = stage, buffer = buffer);
-            tokio::spawn(
-                STAGE_CONFIG
-                    .scope(config, async move {
-                        let pipe_fut = pipe.process(rx_in, tx_out, buffer, cancel_task);
-                        let drain_fut = async move { while rx_out.recv().await.is_some() {} };
-                        let (pipe_res, _) = tokio::join!(pipe_fut, drain_fut);
-                        pipe_res
-                    })
-                    .instrument(span),
-            )
-        };
+        let span = tracing::info_span!("ragpipe.stage", stage = pipe.stage_name(), buffer = buffer);
 
-        #[cfg(not(feature = "tracing"))]
-        let handle = tokio::spawn(STAGE_CONFIG.scope(config, async move {
-            let pipe_fut = pipe.process(rx_in, tx_out, buffer, cancel_task);
-            let drain_fut = async move { while rx_out.recv().await.is_some() {} };
-            let (pipe_res, _) = tokio::join!(pipe_fut, drain_fut);
-            pipe_res
-        }));
+        let task = STAGE_CONFIG.scope(self.make_config(), async move {
+            let run = pipe.process(rx_in, tx_out, buffer, cancel_task.clone());
+            let (result, ()) = tokio::join!(run, drain);
+            result?;
+            // Stages return `Ok` when cancelled. Internal failures only cancel
+            // child tokens, so this one is only ever set from outside.
+            if cancel_task.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            Ok(())
+        });
 
-        (tx_in, cancel, handle)
+        #[cfg(feature = "tracing")]
+        let task = tracing::Instrument::instrument(task, span);
+
+        (tx_in, cancel, tokio::spawn(task))
     }
 }
 

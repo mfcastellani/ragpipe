@@ -4,7 +4,7 @@
 //!   cargo run --example full_rag_pipeline
 //!
 //! This example demonstrates a complete RAG ingestion pipeline:
-//! FsSource → TokenChunker → MockEmbedder → MockVectorStore
+//! FsSource → ByteChunker → MockEmbedder → MockVectorStore
 //!
 //! It showcases:
 //! - Reading a file from disk
@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use ragpipe::chunk::tokens::TokenChunker;
+use ragpipe::chunk::bytes::ByteChunker;
 use ragpipe::error::{Error, Result};
 use ragpipe::pipeline::cancel::CancelToken;
 use ragpipe::pipeline::chain::PipeExt;
@@ -244,7 +244,7 @@ async fn main() -> Result<()> {
         .retry_if(|err| matches!(err, Error::Pipeline { .. }));
 
     let pipeline = FsSource::new(file_path.to_string_lossy().to_string())
-        .pipe(TokenChunker::new(64)) // 64-byte chunks
+        .pipe(ByteChunker::new(64)) // 64-byte chunks
         .pipe(BytesToChunks::new())
         .pipe(MockEmbedder::new(384)) // 384-dimensional embeddings
         .try_map("validate", |embedded: EmbeddedChunk| async move {

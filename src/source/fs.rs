@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::{Receiver, Sender};
@@ -7,14 +7,32 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use crate::error::Result;
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::pipe::Pipe;
+use crate::pipeline::stage;
 
+const DEFAULT_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Streams a file as a sequence of `Bytes`, without loading it into memory.
+///
+/// Reading starts when the stage receives its `()` trigger. If the input closes
+/// without one, the file is not read. Boundaries between messages are arbitrary
+/// and an empty file produces no messages.
 pub struct FsSource {
     path: String,
+    read_chunk_bytes: usize,
 }
 
 impl FsSource {
     pub fn new(path: impl Into<String>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            read_chunk_bytes: DEFAULT_READ_CHUNK_BYTES,
+        }
+    }
+
+    /// Maximum number of bytes per read, and so per message (default 64 KiB).
+    pub fn read_chunk_bytes(mut self, n: usize) -> Self {
+        self.read_chunk_bytes = n.max(1);
+        self
     }
 }
 
@@ -31,44 +49,24 @@ impl Pipe<(), Bytes> for FsSource {
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        #[cfg(feature = "tracing")]
-        let stage = self.stage_name();
+        let name = self.stage_name();
+        if stage::recv(&mut input, &cancel, name).await.is_none() {
+            return Ok(());
+        }
 
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                #[cfg(feature = "tracing")]
-                tracing::event!(tracing::Level::DEBUG, event = "ragpipe.cancelled", stage = stage, where_ = "recv", "ragpipe.cancelled");
+        let file = File::open(&self.path).await?;
+        // `take` caps each read: `BytesMut` may have more capacity than asked.
+        let mut file = file.take(0);
+        loop {
+            file.set_limit(self.read_chunk_bytes as u64);
+            let mut buf = BytesMut::with_capacity(self.read_chunk_bytes);
+            let Some(read) = cancel.run_until_cancelled(file.read_buf(&mut buf)).await else {
+                stage::log_cancelled(name, "read");
                 return Ok(());
-            },
-            _ = input.recv() => {}
+            };
+            if read? == 0 || !stage::send(&output, buf.freeze(), &cancel, name).await {
+                return Ok(());
+            }
         }
-
-        let mut file = File::open(&self.path).await?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf).await?;
-
-        if cancel.is_cancelled() {
-            #[cfg(feature = "tracing")]
-            tracing::event!(
-                tracing::Level::DEBUG,
-                event = "ragpipe.cancelled",
-                stage = stage,
-                where_ = "send",
-                "ragpipe.cancelled"
-            );
-            return Ok(());
-        }
-
-        if output.send(Bytes::from(buf)).await.is_err() {
-            #[cfg(feature = "tracing")]
-            tracing::event!(
-                tracing::Level::INFO,
-                event = "ragpipe.downstream.closed",
-                stage = stage,
-                "ragpipe.downstream.closed"
-            );
-            return Ok(());
-        }
-        Ok(())
     }
 }

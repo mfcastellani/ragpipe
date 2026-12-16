@@ -6,3 +6,4 @@ pub(crate) mod config;
 pub mod pipe;
 pub mod retry;
 pub mod runtime;
+pub(crate) mod stage;

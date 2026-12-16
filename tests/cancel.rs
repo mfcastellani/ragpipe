@@ -43,6 +43,9 @@ async fn cancel_stops_pipeline() -> Result<()> {
     cancel.cancel();
 
     // deve terminar rapidamente (se travar aqui, falha)
-    handle.await??;
+    assert!(matches!(
+        handle.await?,
+        Err(ragpipe::error::Error::Cancelled)
+    ));
     Ok(())
 }

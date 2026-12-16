@@ -1,18 +1,24 @@
 use std::future::Future;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+#[cfg(feature = "tracing")]
+use tracing::Instrument;
 
 use crate::error::Result;
 use crate::pipeline::adapters::{FilterPipe, InspectPipe, MapPipe};
 use crate::pipeline::adapters_try::{TryMapPipe, TryMapRefPipe};
 use crate::pipeline::cancel::CancelToken;
+use crate::pipeline::config::STAGE_CONFIG;
 use crate::pipeline::pipe::Pipe;
 use crate::pipeline::retry::{ErrorAction, ErrorContext, RetryPolicy};
 
 pub struct Chain<A, B, M> {
-    a: A,
+    // Shared because the upstream half runs on its own task.
+    a: Arc<A>,
     b: B,
     _m: PhantomData<fn() -> M>,
 }
@@ -20,7 +26,7 @@ pub struct Chain<A, B, M> {
 impl<A, B, M> Chain<A, B, M> {
     pub fn new(a: A, b: B) -> Self {
         Self {
-            a,
+            a: Arc::new(a),
             b,
             _m: PhantomData,
         }
@@ -63,7 +69,7 @@ where
     I: Send + 'static,
     M: Send + 'static,
     O: Send + 'static,
-    A: Pipe<I, M> + Send + Sync,
+    A: Pipe<I, M> + Send + Sync + 'static,
     B: Pipe<M, O> + Send + Sync,
 {
     fn stage_name(&self) -> &'static str {
@@ -77,78 +83,63 @@ where
         buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let buf = crate::pipeline::config::STAGE_CONFIG
-            .try_with(|cfg| cfg.buffer_for(self.b.stage_name(), buffer))
-            .unwrap_or(buffer);
+        let config = STAGE_CONFIG.try_with(Clone::clone).unwrap_or_default();
+        let buf = config.buffer_for(self.b.stage_name(), buffer);
         let (tx_mid, rx_mid) = mpsc::channel::<M>(buf);
 
-        #[cfg(feature = "tracing")]
-        use tracing::Instrument;
+        // Cancelled if downstream fails. Being a child token, it leaves stages
+        // further downstream free to finish the items they already have.
+        let upstream_cancel = cancel.child_token();
+
+        let a = Arc::clone(&self.a);
+        let left_cancel = upstream_cancel.clone();
+        let left = STAGE_CONFIG.scope(config, async move {
+            a.process(input, tx_mid, buffer, left_cancel).await
+        });
+        let right = self.b.process(rx_mid, output, buffer, cancel);
 
         #[cfg(feature = "tracing")]
-        let left = self
-            .a
-            .process(input, tx_mid, buffer, cancel.clone())
-            .instrument(tracing::info_span!(
-                "ragpipe.stage",
-                stage = self.a.stage_name(),
-                buffer = buffer
-            ));
-
-        #[cfg(not(feature = "tracing"))]
-        let left = self.a.process(input, tx_mid, buffer, cancel.clone());
-
+        let left = left.instrument(tracing::info_span!(
+            "ragpipe.stage",
+            stage = self.a.stage_name(),
+            buffer = buffer
+        ));
         #[cfg(feature = "tracing")]
-        let right = self
-            .b
-            .process(rx_mid, output, buffer, cancel.clone())
-            .instrument(tracing::info_span!(
-                "ragpipe.stage",
-                stage = self.b.stage_name(),
-                buffer = buffer
-            ));
+        let right = right.instrument(tracing::info_span!(
+            "ragpipe.stage",
+            stage = self.b.stage_name(),
+            buffer = buf
+        ));
 
-        #[cfg(not(feature = "tracing"))]
-        let right = self.b.process(rx_mid, output, buffer, cancel.clone());
+        // The upstream half gets its own task so stages run in parallel. A
+        // `JoinSet` aborts it if this future is dropped or panics.
+        let mut upstream = JoinSet::new();
+        upstream.spawn(left);
 
-        tokio::pin!(left);
-        tokio::pin!(right);
+        // If upstream fails it closes `rx_mid`, so downstream drains what was
+        // already produced and then ends by itself.
+        let right_res = right.await;
 
-        let mut left_done = false;
-        let mut right_done = false;
-        let mut left_res: Option<Result<()>> = None;
-        let mut right_res: Option<Result<()>> = None;
-
-        loop {
-            tokio::select! {
-                res = &mut left, if !left_done => {
-                    left_done = true;
-                    if res.is_err() {
-                        #[cfg(feature = "tracing")]
-                        tracing::event!(tracing::Level::DEBUG, event = "ragpipe.cancelled", stage = "chain", where_ = "left_error", "ragpipe.cancelled");
-                        cancel.cancel();
-                    }
-                    left_res = Some(res);
+        let left_res = match &right_res {
+            Ok(()) => upstream.join_next().await,
+            Err(_) => {
+                // If upstream had already failed, that is the root cause.
+                if let Some(Ok(Err(root_cause))) = upstream.try_join_next() {
+                    return Err(root_cause);
                 }
-                res = &mut right, if !right_done => {
-                    right_done = true;
-                    if res.is_err() {
-                        #[cfg(feature = "tracing")]
-                        tracing::event!(tracing::Level::DEBUG, event = "ragpipe.cancelled", stage = "chain", where_ = "right_error", "ragpipe.cancelled");
-                        cancel.cancel();
-                    }
-                    right_res = Some(res);
-                }
+                upstream_cancel.cancel();
+                upstream.join_next().await;
+                return right_res;
             }
+        };
 
-            if left_done && right_done {
-                break;
-            }
+        match left_res {
+            Some(Ok(result)) => result,
+            // Keep panics as panics, as if the stage ran on this task.
+            Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Some(Err(e)) => Err(e.into()),
+            None => Ok(()),
         }
-
-        left_res.unwrap()?;
-        right_res.unwrap()?;
-        Ok(())
     }
 }
 
@@ -191,6 +182,8 @@ where
         Chain::new(self, InspectPipe(f))
     }
 
+    /// Fallible async map. `f` takes each item by value; it is cloned only when
+    /// another attempt may follow, so never without a retry policy.
     fn try_map<N, F, Fut>(self, stage: &'static str, f: F) -> Chain<Self, TryMapPipe<F>, O>
     where
         N: Send + 'static,
@@ -202,11 +195,14 @@ where
         Chain::new(self, TryMapPipe::new(stage, f))
     }
 
+    /// Like `try_map`, but `f` receives an `Arc` of the item: attempts share it
+    /// and it does not need to be `Clone`. The future can keep the `Arc`, so
+    /// the item can be used across `.await`.
     fn try_map_ref<N, F, Fut>(self, stage: &'static str, f: F) -> Chain<Self, TryMapRefPipe<F>, O>
     where
         N: Send + 'static,
-        O: Send + 'static,
-        F: Fn(&O) -> Fut + Send + Sync + 'static,
+        O: Send + Sync + 'static,
+        F: Fn(Arc<O>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<N>> + Send + 'static,
         Self: Send + Sync,
     {

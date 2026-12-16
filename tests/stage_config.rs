@@ -154,7 +154,10 @@ async fn concurrency_stage_cancellation_stops_workers() -> Result<()> {
 
     let result = tokio::time::timeout(Duration::from_millis(500), handle).await;
     assert!(result.is_ok(), "pipeline should stop promptly after cancel");
-    result.unwrap().unwrap()?;
+    assert!(matches!(
+        result.unwrap().unwrap(),
+        Err(ragpipe::error::Error::Cancelled)
+    ));
     Ok(())
 }
 

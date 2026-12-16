@@ -111,6 +111,9 @@ async fn cancellation_during_paused_backoff_finishes_without_advance() -> Result
         "pipeline should stop after cancellation without advancing time"
     );
 
-    handle.await??;
+    assert!(matches!(
+        handle.await?,
+        Err(ragpipe::error::Error::Cancelled)
+    ));
     Ok(())
 }

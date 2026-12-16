@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use proptest::prelude::*;
-use ragpipe::chunk::tokens::TokenChunker;
+use ragpipe::chunk::bytes::ByteChunker;
 use ragpipe::pipeline::chain::PipeExt;
 use ragpipe::pipeline::runtime::Runtime;
 
@@ -10,6 +10,10 @@ mod common;
 use common::{CollectSink, VecSource};
 
 fn run_chunker(input: Vec<u8>, chunk_size: usize) -> Vec<Bytes> {
+    run_chunker_on(vec![Bytes::from(input)], chunk_size)
+}
+
+fn run_chunker_on(inputs: Vec<Bytes>, chunk_size: usize) -> Vec<Bytes> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -19,9 +23,9 @@ fn run_chunker(input: Vec<u8>, chunk_size: usize) -> Vec<Bytes> {
         let collected = Arc::new(Mutex::new(Vec::<Bytes>::new()));
         let sink = CollectSink::new(collected.clone());
 
-        let pipe = VecSource::new(vec![Bytes::from(input)])
+        let pipe = VecSource::new(inputs)
             .strict_downstream(true)
-            .pipe::<Bytes, _>(TokenChunker::new(chunk_size))
+            .pipe::<Bytes, _>(ByteChunker::new(chunk_size))
             .pipe::<(), _>(sink);
 
         let runtime = Runtime::new().buffer(8);
@@ -40,6 +44,18 @@ fn run_chunker(input: Vec<u8>, chunk_size: usize) -> Vec<Bytes> {
 
 proptest! {
     #[test]
+    fn chunks_do_not_depend_on_read_boundaries(
+        text in ".{0,300}",
+        read_size in 1usize..40,
+        chunk_size in 1usize..64
+    ) {
+        let bytes = text.into_bytes();
+        let reads = bytes.chunks(read_size).map(Bytes::copy_from_slice).collect();
+
+        prop_assert_eq!(run_chunker_on(reads, chunk_size), run_chunker(bytes, chunk_size));
+    }
+
+    #[test]
     fn chunker_is_lossless_and_bounded(
         input in proptest::collection::vec(any::<u8>(), 0..4096),
         chunk_size in 1usize..128
@@ -48,7 +64,8 @@ proptest! {
 
         let mut roundtrip = Vec::new();
         for chunk in &chunks {
-            prop_assert!(chunk.len() <= chunk_size);
+            // A single character may exceed very small sizes.
+            prop_assert!(chunk.len() <= chunk_size.max(4));
             roundtrip.extend_from_slice(chunk);
         }
 
@@ -68,7 +85,8 @@ proptest! {
 
         let mut roundtrip = Vec::new();
         for chunk in &chunks {
-            prop_assert!(chunk.len() <= chunk_size);
+            prop_assert!(chunk.len() <= chunk_size.max(4));
+            prop_assert!(std::str::from_utf8(chunk).is_ok());
             roundtrip.extend_from_slice(chunk);
         }
         prop_assert_eq!(roundtrip, bytes);

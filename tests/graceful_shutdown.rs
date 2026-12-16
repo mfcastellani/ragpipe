@@ -74,7 +74,10 @@ async fn cancellation_stops_pipeline_promptly() -> Result<()> {
 
     let result = tokio::time::timeout(Duration::from_millis(500), handle).await;
     assert!(result.is_ok(), "pipeline should stop promptly after cancel");
-    result.unwrap().unwrap()?;
+    assert!(matches!(
+        result.unwrap().unwrap(),
+        Err(ragpipe::error::Error::Cancelled)
+    ));
 
     let elapsed = start.elapsed();
     drain.await.unwrap();

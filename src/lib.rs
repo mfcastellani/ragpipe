@@ -39,13 +39,13 @@
 //! use ragpipe::pipeline::runtime::Runtime;
 //!
 //! use ragpipe::source::fs::FsSource;
-//! use ragpipe::chunk::tokens::TokenChunker;
+//! use ragpipe::chunk::bytes::ByteChunker;
 //! use ragpipe::store::debug::DebugSink;
 //!
 //! #[tokio::main]
 //! async fn main() -> ragpipe::error::Result<()> {
 //!     let pipe = FsSource::new("big.txt")
-//!         .pipe(TokenChunker::new(512))
+//!         .pipe(ByteChunker::new(512))
 //!         .pipe(DebugSink);
 //!
 //!     let rt = Runtime::new().buffer(128);
@@ -182,8 +182,8 @@
 //! `RetryPolicy::new(max_attempts)` retries nothing by default.
 //! Configure retryability explicitly via `.retry_if(...)`.
 //!
-//! `try_map` consumes each item and may require `Clone` when retries are enabled.
-//! For large items, prefer `try_map_ref` to avoid `Clone` during retries:
+//! `try_map` takes each item by value, which requires `Clone`. For large or
+//! non-`Clone` items, `try_map_ref` passes an `Arc` shared by all attempts:
 //!
 //! ```no_run
 //! use ragpipe::pipeline::chain::PipeExt;
@@ -192,11 +192,10 @@
 //! #   S: ragpipe::pipeline::pipe::Pipe<(), Vec<u8>> + Send + Sync + 'static,
 //! # {
 //! let pipeline = source
-//!     .try_map_ref("validate", |bytes| {
-//!         std::future::ready(Ok::<usize, ragpipe::error::Error>(bytes.len()))
-//!     });
+//!     .try_map_ref("embed", |bytes| async move { embed(&bytes).await });
 //! # let _ = pipeline;
 //! # }
+//! # async fn embed(bytes: &[u8]) -> ragpipe::error::Result<usize> { Ok(bytes.len()) }
 //! ```
 //!
 //! ---
@@ -211,6 +210,13 @@
 //!
 //! If a handler is set, its action overrides the policy's default retry/fail
 //! decision. `max_attempts` is still enforced.
+//!
+//! Wrap errors from other crates with [`Error::external`](error::Error::external)
+//! and inspect them with [`Error::downcast_ref`](error::Error::downcast_ref), for
+//! example in `RetryPolicy::retry_if`.
+//!
+//! When a stage fails, the stages before it are stopped at once. The stages after
+//! it finish the items they already received, then the error is reported.
 //!
 //! ---
 //!
@@ -227,8 +233,8 @@
 //!
 //! ## Sink Pipelines
 //!
-//! When the last stage of a pipeline outputs `()`, use [`Runtime::spawn_sink`]
-//! instead of [`Runtime::spawn`] to avoid manually draining the terminal channel:
+//! When the last stage of a pipeline outputs `()`, use [`Runtime::spawn_sink`](pipeline::runtime::Runtime::spawn_sink)
+//! instead of [`Runtime::spawn`](pipeline::runtime::Runtime::spawn) to avoid manually draining the terminal channel:
 //!
 //! ```no_run
 //! use ragpipe::pipeline::chain::PipeExt;
@@ -311,7 +317,8 @@
 //! // Stop everything
 //! cancel.cancel();
 //!
-//! handle.await??;
+//! let result = handle.await?;
+//! assert!(matches!(result, Err(ragpipe::error::Error::Cancelled)));
 //! # Ok(())
 //! # }
 //! ```
@@ -320,7 +327,9 @@
 //!
 //! - Stages should check/await cancellation and exit quickly.
 //! - Retries stop when cancelled, including during backoff sleep.
-//! - Cancellation is cooperative; no task is force-killed.
+//! - `try_map` calls in flight are dropped at their current `.await`.
+//! - Stages return `Ok(())` when cancelled; the handle then resolves to
+//!   [`Error::Cancelled`](error::Error::Cancelled).
 //!
 //! ---
 //!
@@ -355,9 +364,11 @@
 //!                 _ = cancel.cancelled() => break,
 //!                 msg = input.recv() => {
 //!                     let Some(v) = msg else { break; };
-//!                     if output.send(v.to_uppercase()).await.is_err() {
+//!                     // Cancelled, or downstream closed: stop.
+//!                     let send = output.send(v.to_uppercase());
+//!                     let Some(Ok(())) = cancel.run_until_cancelled(send).await else {
 //!                         break;
-//!                     }
+//!                     };
 //!                 }
 //!             }
 //!         }
@@ -369,7 +380,8 @@
 //! Guidelines:
 //!
 //! - Treat `output.send(...).await.is_err()` as graceful downstream shutdown.
-//! - Respect cancellation in receive loops and long operations.
+//! - Respect cancellation in receive loops, sends and long operations.
+//! - Finish when the input closes, which is also how upstream failures arrive.
 //! - Avoid unbounded buffering inside stages.
 //!
 //! ---
@@ -377,6 +389,7 @@
 //! ## API Contracts
 //!
 //! - Bounded memory/backpressure: stages communicate over bounded Tokio channels.
+//! - Parallelism: each stage runs on its own task.
 //! - Cancellation: stages stop promptly when cancelled; no further retries run.
 //! - Retry defaults: `RetryPolicy::new(max_attempts)` retries nothing unless
 //!   `retry_if(...)` is configured.
@@ -387,11 +400,7 @@
 //!
 //! ## Observability
 //!
-//! Enable tracing instrumentation with:
-//!
-//! ```toml
-//! ragpipe = { version = "0.2", features = ["tracing"] }
-//! ```
+//! Tracing instrumentation is on by default (feature `tracing`).
 //!
 //! Minimal subscriber setup:
 //!
@@ -417,17 +426,6 @@
 //!
 //! - `tracing` *(default)*: enables optional tracing spans/logging.
 //! - `ndjson`: enables NDJSON streaming decoder [`ndjson::NdjsonDecoder`].
-//!
-//! ---
-//!
-//! ## Roadmap
-//!
-//! Upcoming pipeline integrations:
-//!
-//! - NDJSON streaming ingestion
-//! - S3 sources
-//! - Embedding providers (OpenAI, local models)
-//! - Vector stores (Qdrant, pgvector)
 //!
 //! ---
 //!

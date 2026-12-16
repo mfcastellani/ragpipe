@@ -80,8 +80,7 @@ async fn fs_source_empty_file() -> Result<()> {
     drain.await.unwrap();
 
     let out = collected.lock().unwrap();
-    assert_eq!(out.len(), 1);
-    assert!(out[0].is_empty(), "empty file should produce empty Bytes");
+    assert!(out.is_empty(), "empty file should produce no messages");
 
     let _ = std::fs::remove_file(&path);
     Ok(())
@@ -111,8 +110,9 @@ async fn fs_source_large_file() -> Result<()> {
     drain.await.unwrap();
 
     let out = collected.lock().unwrap();
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].len(), 1024 * 1024);
+    assert!(out.len() > 1, "file should be streamed in pieces");
+    assert!(out.iter().all(|b| b.len() <= 64 * 1024));
+    assert_eq!(out.concat(), data);
 
     let _ = std::fs::remove_file(&path);
     Ok(())

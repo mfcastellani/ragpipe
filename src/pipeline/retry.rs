@@ -1,9 +1,12 @@
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::Error;
 
 type RetryPredicate = Arc<dyn Fn(&Error) -> bool + Send + Sync>;
+type RetryAfter = Arc<dyn Fn(&Error) -> Option<Duration> + Send + Sync>;
 type BoxErrorHandler = Arc<dyn for<'a> Fn(ErrorContext<'a>) -> ErrorAction + Send + Sync>;
 
 /// Per-item retry policy used by `try_map` and `try_map_ref`.
@@ -17,6 +20,7 @@ pub struct RetryPolicy {
     max_delay: Duration,
     jitter: Option<Duration>,
     retry_if: RetryPredicate,
+    retry_after: Option<RetryAfter>,
 }
 
 impl RetryPolicy {
@@ -31,6 +35,7 @@ impl RetryPolicy {
             max_delay: Duration::from_secs(5),
             jitter: None,
             retry_if: Arc::new(|_| false),
+            retry_after: None,
         }
     }
 
@@ -55,6 +60,11 @@ impl RetryPolicy {
         self
     }
 
+    /// Spread retries randomly over a window of `max_jitter`.
+    ///
+    /// The window starts at the backoff delay. If it would go past `max_delay`
+    /// it is moved back to end there, so retries stay spread out even once the
+    /// backoff has reached its cap.
     pub fn with_jitter(mut self, max_jitter: Duration) -> Self {
         self.jitter = Some(max_jitter);
         self
@@ -68,6 +78,19 @@ impl RetryPolicy {
         self
     }
 
+    /// Read a server-provided delay (such as HTTP `Retry-After`) from the error.
+    ///
+    /// When the callback returns `Some(delay)`, that delay replaces the backoff
+    /// and is **not** capped by `max_delay`. Jitter, if configured, is added on
+    /// top. This does not make an error retryable; see [`RetryPolicy::retry_if`].
+    pub fn retry_after<F>(mut self, delay_hint: F) -> Self
+    where
+        F: Fn(&Error) -> Option<Duration> + Send + Sync + 'static,
+    {
+        self.retry_after = Some(Arc::new(delay_hint));
+        self
+    }
+
     pub fn max_attempts(&self) -> u32 {
         self.max_attempts
     }
@@ -76,17 +99,27 @@ impl RetryPolicy {
         (self.retry_if)(error)
     }
 
-    pub(crate) fn backoff_delay(&self, attempt: u32) -> Duration {
-        let exp = attempt.saturating_sub(1);
-        let mut delay = self.base_delay.saturating_mul(2u32.saturating_pow(exp));
-        delay = delay.min(self.max_delay);
-
-        if let Some(max_jitter) = self.jitter {
-            let jitter = deterministic_jitter(max_jitter, attempt);
-            delay = delay.saturating_add(jitter).min(self.max_delay);
+    /// Delay before the next attempt, honouring a server-provided hint.
+    pub(crate) fn delay_for(&self, attempt: u32, error: &Error) -> Duration {
+        match self.retry_after.as_ref().and_then(|hint| hint(error)) {
+            Some(hint) => hint.saturating_add(random_up_to(self.jitter.unwrap_or_default())),
+            None => self.backoff_delay(attempt),
         }
+    }
 
-        delay
+    fn backoff_delay(&self, attempt: u32) -> Duration {
+        let exp = attempt.saturating_sub(1);
+        let delay = self
+            .base_delay
+            .saturating_mul(2u32.saturating_pow(exp))
+            .min(self.max_delay);
+
+        let Some(max_jitter) = self.jitter else {
+            return delay;
+        };
+        let latest = delay.saturating_add(max_jitter).min(self.max_delay);
+        let earliest = latest.saturating_sub(max_jitter);
+        earliest + random_up_to(latest - earliest)
     }
 }
 
@@ -96,16 +129,17 @@ impl Default for RetryPolicy {
     }
 }
 
-fn deterministic_jitter(max_jitter: Duration, attempt: u32) -> Duration {
-    let nanos = max_jitter.as_nanos().min(u128::from(u64::MAX)) as u64;
+/// Random duration in `0..=max`.
+///
+/// Seeded from the standard library's randomized hasher: plenty for spreading
+/// retries, and it avoids a dependency on a random number crate.
+fn random_up_to(max: Duration) -> Duration {
+    let nanos = max.as_nanos().min(u128::from(u64::MAX)) as u64;
     if nanos == 0 {
         return Duration::ZERO;
     }
-
-    let seed = (attempt as u64)
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    Duration::from_nanos(seed % nanos.saturating_add(1))
+    let random = RandomState::new().build_hasher().finish();
+    Duration::from_nanos(random % nanos.saturating_add(1))
 }
 
 #[derive(Debug)]
@@ -196,10 +230,38 @@ mod tests {
                     .saturating_add(Duration::from_millis(jitter_ms))
                     .min(Duration::from_millis(max_ms));
 
-                prop_assert!(with_jitter >= no_jitter);
+                let lower = upper.saturating_sub(Duration::from_millis(jitter_ms));
+
+                prop_assert!(with_jitter >= lower);
                 prop_assert!(with_jitter <= upper);
                 prop_assert!(with_jitter <= Duration::from_millis(max_ms));
             }
         }
+    }
+
+    #[test]
+    fn jitter_varies_even_at_the_delay_cap() {
+        let policy = RetryPolicy::new(8)
+            .base_delay(Duration::from_secs(1))
+            .max_delay(Duration::from_secs(1))
+            .with_jitter(Duration::from_millis(500));
+
+        let delays: std::collections::HashSet<_> =
+            (0..32).map(|_| policy.backoff_delay(6)).collect();
+        assert!(delays.len() > 1, "jitter must differ between callers");
+    }
+
+    #[test]
+    fn retry_after_hint_overrides_backoff_and_cap() {
+        let policy = RetryPolicy::new(3)
+            .max_delay(Duration::from_secs(1))
+            .retry_after(|err| {
+                matches!(err, Error::Pipeline { .. }).then(|| Duration::from_secs(30))
+            });
+
+        let limited = Error::pipeline("429");
+        let other = Error::Message("500".into());
+        assert_eq!(policy.delay_for(1, &limited), Duration::from_secs(30));
+        assert_eq!(policy.delay_for(1, &other), Duration::from_millis(25));
     }
 }

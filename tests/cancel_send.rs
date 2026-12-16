@@ -76,8 +76,9 @@ async fn cancel_while_upstream_blocked_on_send_finishes_promptly() -> Result<()>
     cancel.cancel();
     drop(tx);
 
-    tokio::time::timeout(Duration::from_millis(300), handle)
+    let result = tokio::time::timeout(Duration::from_millis(300), handle)
         .await
-        .expect("pipeline did not stop after cancellation")??;
+        .expect("pipeline did not stop after cancellation")?;
+    assert!(matches!(result, Err(ragpipe::error::Error::Cancelled)));
     Ok(())
 }

@@ -49,8 +49,10 @@ async fn spawn_sink_with_cancellation() -> Result<()> {
 
     let result = tokio::time::timeout(Duration::from_millis(500), handle).await;
     assert!(result.is_ok(), "pipeline should stop promptly after cancel");
-    // Cancelled pipeline returns Ok(())
-    result.unwrap().unwrap()?;
+    assert!(matches!(
+        result.unwrap().unwrap(),
+        Err(ragpipe::error::Error::Cancelled)
+    ));
     Ok(())
 }
 

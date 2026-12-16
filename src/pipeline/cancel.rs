@@ -1,28 +1,43 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::future::Future;
 
-use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Default)]
-pub struct CancelToken {
-    cancelled: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-}
+/// Cooperative cancellation signal shared by the stages of a pipeline.
+///
+/// Clones refer to the same signal.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(CancellationToken);
 
 impl CancelToken {
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        self.0.cancel();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.0.is_cancelled()
     }
 
+    /// Wait until cancellation. Returns immediately if already cancelled.
     pub async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
+        self.0.cancelled().await;
+    }
+
+    /// Run `future`, dropping it and returning `None` if cancellation comes
+    /// first.
+    ///
+    /// Use this around anything in a custom stage that can wait for long,
+    /// including `output.send(...)`.
+    pub async fn run_until_cancelled<F: Future>(&self, future: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            _ = self.0.cancelled() => None,
+            output = future => Some(output),
         }
-        self.notify.notified().await;
+    }
+
+    /// A token cancelled along with this one, but which can also be cancelled
+    /// on its own without affecting this one.
+    pub fn child_token(&self) -> Self {
+        Self(self.0.child_token())
     }
 }

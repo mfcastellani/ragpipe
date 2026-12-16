@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use ragpipe::chunk::tokens::TokenChunker;
+use ragpipe::chunk::bytes::ByteChunker;
 use ragpipe::error::Result;
 use ragpipe::pipeline::chain::PipeExt;
 use ragpipe::pipeline::runtime::Runtime;
@@ -18,7 +18,7 @@ async fn token_chunker_splits_bytes() -> Result<()> {
     let input = Bytes::from_static(b"abcdefghij");
     let pipe = VecSource::new(vec![input])
         .strict_downstream(true)
-        .pipe::<Bytes, _>(TokenChunker::new(4))
+        .pipe::<Bytes, _>(ByteChunker::new(4))
         .pipe::<(), _>(sink);
 
     let rt = Runtime::new().buffer(8);

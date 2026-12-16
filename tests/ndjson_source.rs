@@ -1,6 +1,7 @@
 #![cfg(feature = "ndjson")]
 
 use ragpipe::error::Result;
+use ragpipe::pipeline::chain::PipeExt;
 use ragpipe::pipeline::runtime::Runtime;
 use ragpipe::source::ndjson::NdjsonSource;
 use serde::Deserialize;
@@ -83,4 +84,23 @@ async fn max_line_bytes_triggers_error() {
     let msg = err.to_string();
     assert!(msg.contains("stage `ndjson` error"));
     assert!(msg.contains("max_line_bytes"));
+}
+
+#[tokio::test]
+async fn valid_records_before_a_bad_line_are_processed() {
+    let path = std::env::temp_dir().join(format!("ragpipe_bad_line_{}", std::process::id()));
+    std::fs::write(&path, "1\n2\noops\n4\n").unwrap();
+
+    let source = NdjsonSource::<u32>::from_file(path.to_string_lossy());
+    let (tx, mut rx, _cancel, handle) = Runtime::new().spawn(source.map(|n| n));
+    tx.send(()).await.unwrap();
+    let mut seen = Vec::new();
+    while let Some(n) = rx.recv().await {
+        seen.push(n);
+    }
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(seen, [1, 2]);
+    let err = handle.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("line 3"), "{err}");
 }

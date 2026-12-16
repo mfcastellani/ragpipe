@@ -1,8 +1,10 @@
 #![cfg(feature = "ndjson")]
 
+use std::sync::{Arc, Mutex};
+
 use bytes::Bytes;
 use ragpipe::error::Result;
-use ragpipe::ndjson::NdjsonDecoder;
+use ragpipe::ndjson::{LineAction, NdjsonDecoder};
 use ragpipe::pipeline::runtime::Runtime;
 use serde::Deserialize;
 use serde_json::Value;
@@ -139,8 +141,42 @@ async fn cancellation_stops_pipeline() -> Result<()> {
     cancel.cancel();
     drop(tx);
 
-    timeout(Duration::from_millis(500), handle)
+    let result = timeout(Duration::from_millis(500), handle)
         .await
-        .expect("decoder should stop promptly after cancellation")??;
+        .expect("decoder should stop promptly after cancellation")?;
+    assert!(matches!(result, Err(ragpipe::error::Error::Cancelled)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_lines_can_be_skipped() -> Result<()> {
+    let rejected = Arc::new(Mutex::new(Vec::new()));
+    let log = rejected.clone();
+    let decoder = NdjsonDecoder::<Row>::new()
+        .max_line_bytes(10)
+        .on_invalid_line(move |bad| {
+            log.lock().unwrap().push((
+                bad.line_number,
+                String::from_utf8_lossy(bad.line).into_owned(),
+            ));
+            LineAction::Skip
+        });
+
+    // Line 3 is too long and arrives in pieces; its tail must not be parsed.
+    let out = run_decoder(
+        decoder,
+        vec![
+            Bytes::from_static(b"{\"id\":1}\noops\n{\"id\":3, \"pad"),
+            Bytes::from_static(b"ding\": 0"),
+            Bytes::from_static(b"}\n{\"id\":4}\n"),
+        ],
+    )
+    .await?;
+
+    assert_eq!(out, vec![Row { id: 1 }, Row { id: 4 }]);
+    assert_eq!(
+        *rejected.lock().unwrap(),
+        [(2, "oops".to_string()), (3, "{\"id\":3, \"".to_string())]
+    );
     Ok(())
 }

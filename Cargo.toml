@@ -1,17 +1,18 @@
 [package]
 name = "ragpipe"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Streaming-first RAG pipelines in Rust"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/mfcastellani/ragpipe"
 readme = "README.md"
-rust-version = "1.75"
+rust-version = "1.85"
 keywords = ["rag", "llm", "streaming", "ai", "pipeline"]
 categories = ["asynchronous", "data-processing"]
 
 [dependencies]
-tokio = { version = "1", features = ["full", "test-util"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+tokio-util = "0.7"
 async-trait = "0.1"
 bytes = "1"
 thiserror = "1"
@@ -26,6 +27,7 @@ ndjson = ["dep:serde", "dep:serde_json"]
 
 [dev-dependencies]
 proptest = "1"
+tokio = { version = "1", features = ["full", "test-util"] }
 
 [[example]]
 name = "ndjson"

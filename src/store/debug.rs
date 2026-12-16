@@ -5,6 +5,7 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use crate::error::Result;
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::pipe::Pipe;
+use crate::pipeline::stage;
 
 pub struct DebugSink;
 
@@ -21,21 +22,8 @@ impl Pipe<Bytes, ()> for DebugSink {
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        #[cfg(feature = "tracing")]
-        let stage = self.stage_name();
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    #[cfg(feature = "tracing")]
-                    tracing::event!(tracing::Level::DEBUG, event = "ragpipe.cancelled", stage = stage, where_ = "recv", "ragpipe.cancelled");
-                    break
-                },
-                msg = input.recv() => {
-                    let Some(chunk) = msg else { break; };
-                    println!("chunk: {} bytes", chunk.len());
-                }
-            }
+        while let Some(chunk) = stage::recv(&mut input, &cancel, self.stage_name()).await {
+            println!("chunk: {} bytes", chunk.len());
         }
         Ok(())
     }

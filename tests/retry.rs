@@ -274,6 +274,9 @@ async fn cancellation_during_retry_stops_pipeline() -> Result<()> {
 
     let finished = tokio::time::timeout(Duration::from_millis(300), handle).await;
     assert!(finished.is_ok(), "pipeline did not stop after cancellation");
-    finished.unwrap().unwrap()?;
+    assert!(matches!(
+        finished.unwrap().unwrap(),
+        Err(ragpipe::error::Error::Cancelled)
+    ));
     Ok(())
 }

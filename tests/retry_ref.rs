@@ -148,6 +148,9 @@ async fn try_map_ref_cancellation_during_backoff_stops() -> Result<()> {
 
     let finished = tokio::time::timeout(Duration::from_millis(300), handle).await;
     assert!(finished.is_ok(), "pipeline did not stop after cancellation");
-    finished.expect("timeout").expect("join failed")?;
+    assert!(matches!(
+        finished.unwrap().unwrap(),
+        Err(ragpipe::error::Error::Cancelled)
+    ));
     Ok(())
 }
