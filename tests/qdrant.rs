@@ -3,6 +3,8 @@
 //!
 //!   cargo test --features qdrant --test qdrant -- --ignored
 
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -198,6 +200,14 @@ async fn pipeline_ingests_twice_without_duplicates() {
         .sum();
     assert!(expected >= 100);
     assert_eq!(count(&store).await, expected as u64);
+    drop_store(store).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a Qdrant server"]
+async fn passes_the_store_checks() {
+    let store = new_store("contract").await;
+    support::check_store(Arc::new(store.clone())).await;
     drop_store(store).await;
 }
 

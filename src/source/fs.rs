@@ -4,10 +4,10 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::error::Result;
+use crate::error::{Result, io_error_at};
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::pipe::Pipe;
-use crate::pipeline::stage;
+use crate::pipeline::stage::{self, StageIo};
 
 const DEFAULT_READ_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -22,6 +22,7 @@ pub struct FsSource {
 }
 
 impl FsSource {
+    /// Stream the file at `path`.
     pub fn new(path: impl Into<String>) -> Self {
         Self {
             path: path.into(),
@@ -49,22 +50,25 @@ impl Pipe<(), Bytes> for FsSource {
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let name = self.stage_name();
-        if stage::recv(&mut input, &cancel, name).await.is_none() {
+        let mut io = StageIo::new(self.stage_name(), &cancel);
+        if io.recv(&mut input).await.is_none() {
             return Ok(());
         }
 
-        let file = File::open(&self.path).await?;
+        let file = File::open(&self.path)
+            .await
+            .map_err(|e| io_error_at(self.path.as_ref(), e))?;
         // `take` caps each read: `BytesMut` may have more capacity than asked.
         let mut file = file.take(0);
         loop {
             file.set_limit(self.read_chunk_bytes as u64);
             let mut buf = BytesMut::with_capacity(self.read_chunk_bytes);
             let Some(read) = cancel.run_until_cancelled(file.read_buf(&mut buf)).await else {
-                stage::log_cancelled(name, "read");
+                stage::log_cancelled(self.stage_name(), "read");
                 return Ok(());
             };
-            if read? == 0 || !stage::send(&output, buf.freeze(), &cancel, name).await {
+            let read = read.map_err(|e| io_error_at(self.path.as_ref(), e))?;
+            if read == 0 || !io.send(&output, buf.freeze()).await {
                 return Ok(());
             }
         }

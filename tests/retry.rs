@@ -280,3 +280,25 @@ async fn cancellation_during_retry_stops_pipeline() -> Result<()> {
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_handler_can_leave_the_decision_to_the_policy() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use ragpipe::pipeline::adapters_try::TryMapPipe;
+
+    for (message, expected) in [("transient", 3), ("permanent", 1)] {
+        let calls = Arc::new(AtomicU32::new(0));
+        let counter = calls.clone();
+        let pipe = TryMapPipe::new("call", move |()| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move { Err::<(), _>(Error::pipeline(message)) }
+        })
+        .with_retry(RetryPolicy::new(3).retry_if(|e| e.to_string().contains("transient")))
+        .on_error(|_| ErrorAction::Default);
+        let (tx, _cancel, handle) = Runtime::new().spawn_sink(pipe);
+        tx.send(()).await.unwrap();
+        assert!(handle.await.unwrap().is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), expected, "{message}");
+    }
+}

@@ -7,11 +7,11 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, io_error_at};
 use crate::ndjson::lines::{InvalidLine, LineAction, LineConfig, LineParser};
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::pipe::Pipe;
-use crate::pipeline::stage;
+use crate::pipeline::stage::{self, StageIo};
 
 const DEFAULT_READ_CHUNK_BYTES: usize = 8 * 1024;
 
@@ -84,23 +84,24 @@ where
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let name = self.stage_name();
-        if stage::recv(&mut input, &cancel, name).await.is_none() {
+        let mut io = StageIo::new(self.stage_name(), &cancel);
+        if io.recv(&mut input).await.is_none() {
             return Ok(());
         }
 
         let mut file = File::open(&self.path)
             .await
-            .map_err(|e| Error::stage_source("ndjson", e.into()))?;
+            .map_err(|e| Error::stage_source("ndjson", io_error_at(self.path.as_ref(), e)))?;
         let mut read_buf = vec![0_u8; self.read_chunk_bytes];
-        let mut parser = LineParser::new(&self.lines, output, cancel.clone(), name);
+        let mut parser = LineParser::new(&self.lines, output, io);
 
         loop {
             let Some(read) = cancel.run_until_cancelled(file.read(&mut read_buf)).await else {
-                stage::log_cancelled(name, "read");
+                stage::log_cancelled(self.stage_name(), "read");
                 return Ok(());
             };
-            let n = read.map_err(|e| Error::stage_source("ndjson", e.into()))?;
+            let n = read
+                .map_err(|e| Error::stage_source("ndjson", io_error_at(self.path.as_ref(), e)))?;
             if n == 0 {
                 return parser.finish().await;
             }

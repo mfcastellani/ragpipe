@@ -6,9 +6,9 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use crate::error::Result;
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::pipe::Pipe;
-use crate::pipeline::stage;
+use crate::pipeline::stage::{self, StageIo};
 
-/// map: O -> N
+/// Transforms each item with the closure.
 pub struct MapPipe<F>(pub F);
 
 #[async_trait]
@@ -29,10 +29,10 @@ where
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let name = self.stage_name();
-        while let Some(v) = stage::recv(&mut input, &cancel, name).await {
+        let mut io = StageIo::new(self.stage_name(), &cancel);
+        while let Some(v) = io.recv(&mut input).await {
             let started = Instant::now();
-            if !stage::send(&output, (self.0)(v), &cancel, name).await {
+            if !io.send(&output, (self.0)(v)).await {
                 break;
             }
             stage::yield_if_slow(started).await;
@@ -41,6 +41,7 @@ where
     }
 }
 
+/// Keeps the items for which the closure returns `true`.
 pub struct FilterPipe<P>(pub P);
 
 #[async_trait]
@@ -60,10 +61,10 @@ where
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let name = self.stage_name();
-        while let Some(v) = stage::recv(&mut input, &cancel, name).await {
+        let mut io = StageIo::new(self.stage_name(), &cancel);
+        while let Some(v) = io.recv(&mut input).await {
             let started = Instant::now();
-            if (self.0)(&v) && !stage::send(&output, v, &cancel, name).await {
+            if (self.0)(&v) && !io.send(&output, v).await {
                 break;
             }
             stage::yield_if_slow(started).await;
@@ -72,6 +73,7 @@ where
     }
 }
 
+/// Calls the closure with each item and passes the item on.
 pub struct InspectPipe<F>(pub F);
 
 #[async_trait]
@@ -91,11 +93,11 @@ where
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let name = self.stage_name();
-        while let Some(v) = stage::recv(&mut input, &cancel, name).await {
+        let mut io = StageIo::new(self.stage_name(), &cancel);
+        while let Some(v) = io.recv(&mut input).await {
             let started = Instant::now();
             (self.0)(&v);
-            if !stage::send(&output, v, &cancel, name).await {
+            if !io.send(&output, v).await {
                 break;
             }
             stage::yield_if_slow(started).await;
@@ -125,10 +127,10 @@ where
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let name = "flatten";
-        while let Some(items) = stage::recv(&mut input, &cancel, name).await {
+        let mut io = StageIo::new("flatten", &cancel);
+        while let Some(items) = io.recv(&mut input).await {
             for item in items {
-                if !stage::send(&output, item, &cancel, name).await {
+                if !io.send(&output, item).await {
                     return Ok(());
                 }
             }

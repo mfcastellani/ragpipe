@@ -11,6 +11,8 @@ Each stage is a Pipe:
 ```rust,ignore
 #[async_trait]
 pub trait Pipe<I, O>: Send + Sync {
+    fn stage_name(&self) -> &'static str;
+
     async fn process(
         &self,
         input: Receiver<I>,
@@ -126,23 +128,65 @@ For limits on something else, such as tokens per minute, call
 
 `on_error` can decide per-item behavior:
 
-- `ErrorAction::Retry`: retry the same item (still bounded by `max_attempts`)
+- `ErrorAction::Default`: let the retry policy decide, as without a handler
+- `ErrorAction::Retry`: retry the same item, even if `retry_if` would not (still
+  bounded by `max_attempts`)
 - `ErrorAction::Skip`: drop current item and continue stream processing
 - `ErrorAction::Fail(err)`: fail stage immediately with `err`
 
-If an error handler is registered, its action overrides the policy's default retry/fail decision.
-`max_attempts` remains enforced.
+If an error handler is registered, its action replaces the policy's decision.
+Return `Default` for the errors it has no opinion about.
 
 ```rust,ignore
+use ragpipe::error::Error;
 use ragpipe::pipeline::retry::ErrorAction;
 
 let pipeline = source
     .try_map("embed", |chunk| async move { embed(chunk).await })
     .on_error(|ctx| {
         eprintln!("stage={} attempt={} err={}", ctx.stage, ctx.attempt, ctx.error);
-        ErrorAction::Skip
+        match ctx.error {
+            Error::Pipeline { context: "empty" } => ErrorAction::Skip,
+            _ => ErrorAction::Default,
+        }
     });
 ```
+
+### Dead letters
+
+By default, an item that fails stops the pipeline. `on_error` can skip it, but
+then it is gone. `dead_letters` sends it to a channel, with its error, and goes on
+with the next ones:
+
+```rust,ignore
+let (failed, mut letters) = tokio::sync::mpsc::channel(16);
+let pipeline = source
+    .try_map_ref("embed", |batch| async move { embed_batch(&batch).await })
+    .with_retry(retry)
+    .dead_letters(failed);
+
+let recorder = tokio::spawn(async move {
+    while let Some(letter) = letters.recv().await {
+        // letter.stage, letter.item, letter.error, letter.attempts
+    }
+});
+```
+
+- **When:** the error is not retryable, or the attempts are used up.
+- **Read it while the pipeline runs.** When the channel is full, the stage waits.
+  It closes when the pipeline ends. If the receiver is dropped, failures stop the
+  pipeline again.
+- **Problems that affect every item**, such as a wrong API key, would turn all of
+  them into dead letters. Return `ErrorAction::Fail` from `on_error` for those.
+- **The item** is what the stage received, in an `Arc` in `try_map_ref` stages.
+- **Batches:** `embed_with`, `upsert_into`, `Incremental::store` and your own
+  `TryMapPipe::by_batch` stages split a batch that fails with an error that is
+  not retryable, until only the bad items are left. Those become dead letters, as
+  batches of one, and the others go on. `ErrorAction::Skip` works the same way. In
+  a batch of 64 this takes about 12 more calls for each bad item. Set `retry_if`:
+  without it no error is retryable, and an outage would split every batch.
+
+[`examples/dead_letters.rs`](../examples/dead_letters.rs) records them in a file.
 
 ## Runtime
 
@@ -161,7 +205,8 @@ handle.await??;
 
 ### buffer_stage
 
-Override the intermediate channel buffer for a specific named stage:
+Override the buffer of the channel that feeds a specific stage. For the first
+stage, it is the channel you send to:
 
 ```rust,ignore
 let rt = Runtime::new()
@@ -188,9 +233,14 @@ source
 ```
 
 Ordering buffers nothing extra, but one slow item eventually holds up the other
-workers. This setting only
-applies to `try_map` / `try_map_ref` stages — `map`, `filter`, `inspect`,
-and custom `Pipe` implementations are unaffected.
+workers.
+
+Only `try_map` and `try_map_ref` stages can have several workers, and the stages
+made of them: `embed_with`, `upsert_into`, `chunk_with` and `Incremental`.
+
+A setting for a stage that does not exist, or that cannot have workers, is
+ignored. The `ragpipe.setting.unused` warning in the [traces](#observability)
+tells you about it, so a typo does not go unnoticed.
 
 All three options compose:
 
@@ -251,6 +301,35 @@ match cancel.run_until_cancelled(output.send(item)).await {
   sending it, they finish without reading anything.
 - **Minimum sizes:** buffer, worker and chunk sizes of 0 are treated as 1.
 
+## Metrics
+
+`Metrics` counts what each stage does. Read it whenever you want, also while the
+pipeline runs:
+
+```rust,ignore
+let metrics = Metrics::new();
+let rt = Runtime::new().metrics(&metrics);
+let (tx, _cancel, handle) = rt.spawn_sink(pipeline);
+
+for s in metrics.snapshot() {
+    println!("{}: {} in, {} out, busy {:?}", s.stage, s.received, s.sent, s.busy);
+}
+```
+
+There are also counts of `errors`, `retries`, `skipped` and `dead_letters`.
+
+`busy` is the time spent working, added up over the workers of the stage. Waiting
+for input, for room downstream, for a rate limit or for a retry does not count. To
+find the bottleneck, divide it by the elapsed time and the number of workers: the
+stage near 100% holds up the others. Give it more workers, if it is a `try_map`
+stage.
+
+Stages with the same name, such as two `map`s, are counted as one. Custom `Pipe`s
+are not counted. ragpipe does not depend on a metrics library: export the snapshot
+to the one you use.
+
+[`examples/metrics.rs`](../examples/metrics.rs) prints a table.
+
 ## Observability
 
 Tracing instrumentation is on by default. To leave it out, set
@@ -276,4 +355,5 @@ With this enabled, ragpipe emits structured spans/events like:
 - `ragpipe.retry.exhausted`
 - `ragpipe.error_handler.action`
 - `ragpipe.downstream.closed`
+- `ragpipe.setting.unused`
 - `ragpipe.cancelled`

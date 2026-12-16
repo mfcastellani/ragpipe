@@ -1,9 +1,43 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.5.0 (2026-12-16)
+
+The first version on crates.io. Changes are relative to the earlier ones, which
+were only available from git.
 
 ### Added
 
+- `Incremental`: embeds only new chunks, deletes the ones a document no longer has, and resumes interrupted runs.
+- `dead_letters`, to send failed items to a channel instead of stopping the pipeline.
+- `Metrics` and `Runtime::metrics`, with counts and busy time for each stage.
+- Benchmarks (`cargo bench --all-features`).
+- `Embedder::model`. `Incremental` stores it with each chunk and embeds again those of another model.
+- `TryMapPipe::by_batch`, used by `embed_with`, `upsert_into` and `Incremental::store`: with dead letters or `Skip`, one bad item no longer takes its whole batch along.
+- `ErrorAction::Default`, for handlers that leave some errors to the retry policy.
+- `chunk_with`, to chunk documents in parallel.
+- A `ragpipe.setting.unused` warning for `Runtime` settings that apply to no stage.
+- `TryMapPipe`, `ErrorAction`, `embed_with` and `upsert_into` in the prelude.
+
+### Fixed
+
+- `buffer_stage` had no effect on the first stage.
+- A byte order mark hid the first Markdown heading, and made NDJSON fail on its first line.
+- `FsSource` and `NdjsonSource` errors now say which file they are about.
+
+### Changed (breaking)
+
+- `VectorStore` has three more required methods: `document_chunks`, `update` and `delete`.
+- `Embedder` has one more required method: `model`.
+- `ErrorAction` has one more variant: `Default`.
+
+## 0.4.0 (not published on crates.io)
+
+### Added
+
+- `Embedder` trait, and `embed_with` to use one as a pipeline stage.
+- `OpenAiEmbedder` behind the `openai` feature, for OpenAI and compatible servers.
+- `PgVectorStore` behind the `pgvector` feature, for Postgres.
+- `ChunkId::from_bytes`.
 - `VectorStore` trait, and `upsert_into` to end a pipeline in a store.
 - `QdrantStore` behind the `qdrant` feature, with `is_transient` and `retry_after` for retry policies.
 
@@ -28,7 +62,7 @@
 - `serde` and `serde_json` are no longer optional.
 - Minimum supported Rust version is 1.100, and the crate uses edition 2024.
 
-## 0.2.0
+## 0.2.0 (not published on crates.io)
 
 ### Changed (breaking)
 

@@ -9,10 +9,13 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, io_error_at};
 
 /// Arbitrary JSON attributes, typically stored next to the vector for filtering.
 pub type Metadata = serde_json::Map<String, Value>;
+
+/// Byte order mark.
+const BOM: char = '\u{feff}';
 
 /// A source text, before chunking.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,6 +23,7 @@ pub struct Document {
     /// Identifies the source across runs: a path, URL or database key. Chunk
     /// ids derive from it, so it must be stable and unique.
     pub id: String,
+    /// The whole content.
     pub text: String,
     /// Copied to every chunk of the document.
     #[serde(default)]
@@ -27,6 +31,7 @@ pub struct Document {
 }
 
 impl Document {
+    /// A document without metadata.
     pub fn new(id: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -43,6 +48,9 @@ impl Document {
 
     /// Read a UTF-8 file. The path, as given, becomes the document id.
     ///
+    /// A byte order mark at the start, as some Windows programs write, is left
+    /// out of the text. Chunk ranges do not count it.
+    ///
     /// Fits `try_map`, which adds retries, skipping and concurrency:
     ///
     /// ```
@@ -54,10 +62,11 @@ impl Document {
     /// ```
     pub async fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let text = tokio::fs::read_to_string(path).await.map_err(|e| {
-            // Keep the kind, so callers can still match on e.g. `NotFound`.
-            std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
-        })?;
+        let read = tokio::fs::read_to_string(path).await;
+        let mut text = read.map_err(|e| io_error_at(path, e))?;
+        if text.starts_with(BOM) {
+            text.drain(..BOM.len_utf8());
+        }
         Ok(Self::new(path.to_string_lossy(), text))
     }
 }
@@ -67,9 +76,11 @@ impl Document {
 pub struct Chunk {
     /// Same document id, headings and text give the same id. See [`ChunkId`].
     pub id: ChunkId,
+    /// The [`Document::id`] it comes from.
     pub document_id: String,
     /// Position among the chunks of the document, from 0.
     pub index: usize,
+    /// The piece itself, without headings.
     pub text: String,
     /// Byte range of `text` within the document's text, for citations.
     pub range: Range<usize>,
@@ -79,6 +90,7 @@ pub struct Chunk {
     pub headings: Vec<String>,
     /// Size of [`Chunk::embedding_text`], in tokens of the chunker's tokenizer.
     pub size: usize,
+    /// Copied from the document.
     #[serde(default)]
     pub metadata: Metadata,
 }
@@ -111,7 +123,9 @@ pub(crate) fn embedding_text(headings: &[String], text: &str) -> String {
 /// A [`Chunk`] with its vector, ready to be stored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EmbeddedChunk {
+    /// What was embedded.
     pub chunk: Chunk,
+    /// The vector of [`Chunk::embedding_text`].
     pub embedding: Vec<f32>,
 }
 
@@ -134,6 +148,11 @@ impl ChunkId {
         id[6] = (id[6] & 0x0F) | 0x80; // version 8: custom
         id[8] = (id[8] & 0x3F) | 0x80; // RFC 9562 variant
         Self(id)
+    }
+
+    /// The inverse of [`ChunkId::as_bytes`], for ids read from a store.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
     }
 
     /// The 16 bytes of the UUID.

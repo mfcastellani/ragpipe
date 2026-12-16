@@ -11,10 +11,11 @@ use tokio::task::JoinSet;
 use crate::error::{Error, Result};
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::config::STAGE_CONFIG;
-use crate::pipeline::pipe::Pipe;
+use crate::pipeline::dead_letter::{DeadLetter, DeadLetters};
+use crate::pipeline::pipe::{Pipe, StageInfo};
 use crate::pipeline::rate_limit::RateLimiter;
 use crate::pipeline::retry::{ErrorAction, ErrorContext, ErrorHandler, RetryPolicy};
-use crate::pipeline::stage;
+use crate::pipeline::stage::{self, StageIo};
 
 /// Passes items to the closure by value. See [`TryMapPipe::new`].
 pub struct ByValue;
@@ -22,12 +23,17 @@ pub struct ByValue;
 /// Passes items to the closure in an `Arc`. See [`TryMapPipe::by_ref`].
 pub struct ByRef;
 
+/// Passes batches to the closure in an `Arc`, and can split them. See
+/// [`TryMapPipe::by_batch`].
+pub struct ByBatch;
+
 /// Fallible async stage with retries, created by `try_map` and `try_map_ref`.
 ///
 /// Create it directly to use it as the first stage of a pipeline.
-pub struct TryMapPipe<F, K = ByValue> {
+pub struct TryMapPipe<F, K = ByValue, D = ()> {
     f: Arc<F>,
     settings: Settings,
+    dead_letters: D,
     _kind: PhantomData<fn() -> K>,
 }
 
@@ -45,6 +51,24 @@ impl<F> TryMapPipe<F, ByRef> {
     }
 }
 
+impl<F> TryMapPipe<F, ByBatch> {
+    /// `f` takes each batch in an `Arc`. [`embed_with`](crate::embed::embed_with)
+    /// and [`upsert_into`](crate::store::upsert_into) are made of this.
+    ///
+    /// One bad item must not cost the whole batch. So, when a batch would be
+    /// skipped or become a dead letter because of an error that is not retryable,
+    /// it is split in halves that are tried on their own, until only the bad
+    /// items are left. The stage then sends one output for each part that worked.
+    ///
+    /// Isolating one item in a batch of 64 takes about 12 more calls. If the
+    /// error affects every item, such as a wrong API key, splitting is a waste:
+    /// return `ErrorAction::Fail` from [`on_error`](TryMapPipe::on_error) for it.
+    /// And set `retry_if`, since without it no error is retryable.
+    pub fn by_batch(stage: &'static str, f: F) -> Self {
+        Self::with_kind(stage, f)
+    }
+}
+
 impl<F, K> TryMapPipe<F, K> {
     fn with_kind(stage: &'static str, f: F) -> Self {
         Self {
@@ -56,10 +80,13 @@ impl<F, K> TryMapPipe<F, K> {
                 rate_limit: None,
                 ordered: false,
             },
+            dead_letters: (),
             _kind: PhantomData,
         }
     }
+}
 
+impl<F, K, D> TryMapPipe<F, K, D> {
     /// Configure retry policy for this stage.
     ///
     /// `RetryPolicy::new(max_attempts)` does not retry by default until
@@ -71,8 +98,9 @@ impl<F, K> TryMapPipe<F, K> {
 
     /// Install a per-item error handler.
     ///
-    /// If set, this handler overrides the policy's default retry/fail decision.
-    /// `ErrorAction::Retry` still obeys `max_attempts`.
+    /// Its answer replaces the decision of the retry policy. Return
+    /// `ErrorAction::Default` for errors that the policy should decide about.
+    /// `ErrorAction::Retry` ignores `retry_if`, but still obeys `max_attempts`.
     pub fn on_error<H>(mut self, handler: H) -> Self
     where
         H: for<'a> Fn(ErrorContext<'a>) -> ErrorAction + Send + Sync + 'static,
@@ -95,11 +123,57 @@ impl<F, K> TryMapPipe<F, K> {
         self.settings.ordered = true;
         self
     }
+
+    /// Send items that fail to `channel`, and go on with the next ones.
+    ///
+    /// An item fails when its error is not retryable or its attempts are used
+    /// up. Without this, that stops the pipeline. An [`on_error`] handler still
+    /// decides first: `Skip` drops the item, and `Fail` stops the pipeline, which
+    /// is how to tell a bad item from a problem that affects all of them.
+    ///
+    /// Read the channel while the pipeline runs: when it is full, the stage
+    /// waits. If the receiver is dropped, failures stop the pipeline again.
+    /// Panics are never sent. Batches may be split first: see
+    /// [`by_batch`](TryMapPipe::by_batch).
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    /// use ragpipe::document::Document;
+    /// use ragpipe::pipeline::adapters_try::TryMapPipe;
+    ///
+    /// # async fn example() {
+    /// let (failed, mut letters) = tokio::sync::mpsc::channel(16);
+    /// let load = TryMapPipe::new("load", Document::from_file::<PathBuf>).dead_letters(failed);
+    ///
+    /// tokio::spawn(async move {
+    ///     while let Some(letter) = letters.recv().await {
+    ///         eprintln!("{:?}: {}", letter.item, letter.error);
+    ///     }
+    /// });
+    /// # drop::<ragpipe::pipeline::chain::Chain<_, _, Document>>(
+    /// #     ragpipe::pipeline::chain::PipeExt::map(load, |d: Document| d.id),
+    /// # );
+    /// # }
+    /// ```
+    ///
+    /// [`on_error`]: TryMapPipe::on_error
+    pub fn dead_letters<T>(
+        self,
+        channel: Sender<DeadLetter<T>>,
+    ) -> TryMapPipe<F, K, Sender<DeadLetter<T>>> {
+        TryMapPipe {
+            f: self.f,
+            settings: self.settings,
+            dead_letters: channel,
+            _kind: PhantomData,
+        }
+    }
 }
 
 #[async_trait]
-impl<I, O, F, Fut> Pipe<I, O> for TryMapPipe<F>
+impl<I, O, F, Fut, D> Pipe<I, O> for TryMapPipe<F, ByValue, D>
 where
+    D: DeadLetters<I>,
     I: Send + Clone + 'static,
     O: Send + 'static,
     F: Fn(I) -> Fut + Send + Sync + 'static,
@@ -107,6 +181,10 @@ where
 {
     fn stage_name(&self) -> &'static str {
         self.settings.stage
+    }
+
+    fn stages(&self) -> Vec<StageInfo> {
+        vec![StageInfo::with_workers(self.settings.stage)]
     }
 
     async fn process(
@@ -117,22 +195,31 @@ where
         cancel: CancelToken,
     ) -> Result<()> {
         let f = Arc::clone(&self.f);
-        // The final attempt can take the item instead of cloning it.
+        // The final attempt can take the item instead of cloning it, unless it
+        // may still become a dead letter.
         let call = move |item: &mut Option<I>, last_attempt: bool| {
-            let item = if last_attempt {
+            let item = if last_attempt && !D::ENABLED {
                 item.take()
             } else {
                 item.clone()
             };
             f(item.expect("item is only taken by the last attempt"))
         };
-        run_stage(&self.settings, input, output, cancel, Some, call).await
+        let job = Job {
+            hold: Some,
+            release: |item| item,
+            split: |_| None,
+            call,
+            dead_letters: self.dead_letters.clone(),
+        };
+        run_stage(self.settings.clone(), input, output, cancel, job).await
     }
 }
 
 #[async_trait]
-impl<I, O, F, Fut> Pipe<I, O> for TryMapPipe<F, ByRef>
+impl<I, O, F, Fut, D> Pipe<I, O> for TryMapPipe<F, ByRef, D>
 where
+    D: DeadLetters<Arc<I>>,
     I: Send + Sync + 'static,
     O: Send + 'static,
     F: Fn(Arc<I>) -> Fut + Send + Sync + 'static,
@@ -140,6 +227,10 @@ where
 {
     fn stage_name(&self) -> &'static str {
         self.settings.stage
+    }
+
+    fn stages(&self) -> Vec<StageInfo> {
+        vec![StageInfo::with_workers(self.settings.stage)]
     }
 
     async fn process(
@@ -151,7 +242,55 @@ where
     ) -> Result<()> {
         let f = Arc::clone(&self.f);
         let call = move |item: &mut Arc<I>, _last_attempt: bool| f(Arc::clone(item));
-        run_stage(&self.settings, input, output, cancel, Arc::new, call).await
+        let job = Job {
+            hold: Arc::new,
+            release: Some,
+            split: |_| None,
+            call,
+            dead_letters: self.dead_letters.clone(),
+        };
+        run_stage(self.settings.clone(), input, output, cancel, job).await
+    }
+}
+
+#[async_trait]
+impl<T, O, F, Fut, D> Pipe<Vec<T>, O> for TryMapPipe<F, ByBatch, D>
+where
+    D: DeadLetters<Arc<Vec<T>>>,
+    T: Clone + Send + Sync + 'static,
+    O: Send + 'static,
+    F: Fn(Arc<Vec<T>>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<O>> + Send + 'static,
+{
+    fn stage_name(&self) -> &'static str {
+        self.settings.stage
+    }
+
+    fn stages(&self) -> Vec<StageInfo> {
+        vec![StageInfo::with_workers(self.settings.stage)]
+    }
+
+    async fn process(
+        &self,
+        input: Receiver<Vec<T>>,
+        output: Sender<O>,
+        _buffer: usize,
+        cancel: CancelToken,
+    ) -> Result<()> {
+        let f = Arc::clone(&self.f);
+        let call = move |batch: &mut Arc<Vec<T>>, _last_attempt: bool| f(Arc::clone(batch));
+        let job = Job {
+            hold: Arc::new,
+            release: Some,
+            split: |batch: &Arc<Vec<T>>| {
+                let (left, right) = batch.split_at(batch.len() / 2);
+                let halves = || (Arc::new(left.to_vec()), Arc::new(right.to_vec()));
+                (batch.len() > 1).then(halves)
+            },
+            call,
+            dead_letters: self.dead_letters.clone(),
+        };
+        run_stage(self.settings.clone(), input, output, cancel, job).await
     }
 }
 
@@ -166,60 +305,84 @@ struct Settings {
     ordered: bool,
 }
 
+/// What became of an item.
 enum RunResult<O> {
     Emit(O),
+    /// The outputs of the parts of a batch that was split.
+    EmitParts(Vec<O>),
     Skip,
     Stop,
 }
 
+/// What became of an item, or of a part of one.
+enum Tried<H, O> {
+    Emit(O),
+    Skip,
+    Stop,
+    Split(H, H),
+}
+
+/// What differs between `try_map` and `try_map_ref`.
+struct Job<I, H, T, C, D> {
+    /// Wraps an item in whatever `call` needs to make several attempts.
+    hold: fn(I) -> H,
+    /// Gets the item back for a dead letter.
+    release: fn(H) -> Option<T>,
+    /// Halves a batch. `None` for anything that cannot be split.
+    split: fn(&H) -> Option<(H, H)>,
+    call: C,
+    dead_letters: D,
+}
+
 /// Process `input` with as many workers as the runtime configured.
-///
-/// `hold` wraps an item in whatever `call` needs to make several attempts.
-async fn run_stage<I, H, O, C, Fut>(
-    settings: &Settings,
+async fn run_stage<I, H, T, O, C, Fut, D>(
+    settings: Settings,
     input: Receiver<I>,
     output: Sender<O>,
     cancel: CancelToken,
-    hold: fn(I) -> H,
-    call: C,
+    job: Job<I, H, T, C, D>,
 ) -> Result<()>
 where
     I: Send + 'static,
     H: Send + 'static,
+    T: Send + 'static,
     O: Send + 'static,
     C: Fn(&mut H, bool) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<O>> + Send + 'static,
+    D: DeadLetters<T>,
 {
     let workers = STAGE_CONFIG
         .try_with(|cfg| cfg.concurrency_for(settings.stage))
         .unwrap_or(1);
 
+    let io = StageIo::new(settings.stage, &cancel);
     let worker = Arc::new(Worker {
-        settings: settings.clone(),
+        settings,
         input: Mutex::new(Intake {
             items: input,
             last_done: None,
         }),
         output,
         cancel,
-        hold,
-        call,
+        job,
     });
 
     if workers <= 1 {
-        return worker.run().await;
+        return worker.run(io).await;
     }
 
     let mut set = JoinSet::new();
     for _ in 0..workers {
         let worker = Arc::clone(&worker);
-        let task = async move { worker.run().await };
+        let io = io.for_worker();
+        let task = async move { worker.run(io).await };
         #[cfg(feature = "tracing")]
         let task = tracing::Instrument::in_current_span(task);
         set.spawn(task);
     }
     // Workers now hold the only references to the channels.
     drop(worker);
+    drop(io);
 
     // On the first failure (error or panic) stop the others right away: work
     // they would still do, such as paid API calls, is wasted.
@@ -249,37 +412,33 @@ struct Turn {
     done: oneshot::Sender<()>,
 }
 
-struct Worker<I, H, O, C> {
+struct Worker<I, H, T, O, C, D> {
     settings: Settings,
     input: Mutex<Intake<I>>,
     output: Sender<O>,
     cancel: CancelToken,
-    hold: fn(I) -> H,
-    call: C,
+    job: Job<I, H, T, C, D>,
 }
 
-impl<I, H, O, C, Fut> Worker<I, H, O, C>
+impl<I, H, T, O, C, Fut, D> Worker<I, H, T, O, C, D>
 where
+    D: DeadLetters<T>,
     C: Fn(&mut H, bool) -> Fut,
     Fut: Future<Output = Result<O>>,
 {
-    async fn run(&self) -> Result<()> {
-        let stage = self.settings.stage;
+    async fn run(&self, mut io: StageIo) -> Result<()> {
         loop {
-            let next = self.cancel.run_until_cancelled(self.next_item()).await;
-            let (item, turn) = match next {
-                Some(Some(next)) => next,
-                Some(None) => return Ok(()),
-                None => {
-                    stage::log_cancelled(stage, "recv");
-                    return Ok(());
-                }
+            let next = io.wait("recv", self.next_item()).await;
+            let Some(Some((item, turn))) = next else {
+                return Ok(()); // cancelled, or no more input
             };
+            io.count(|c| &c.received);
 
             let started = Instant::now();
-            let value = match self.run_item(item).await? {
-                RunResult::Emit(value) => Some(value),
-                RunResult::Skip => None,
+            let (value, parts) = match self.run_item(item, &mut io).await? {
+                RunResult::Emit(value) => (Some(value), Vec::new()),
+                RunResult::EmitParts(parts) => (None, parts),
+                RunResult::Skip => (None, Vec::new()),
                 RunResult::Stop => return Ok(()),
             };
 
@@ -288,16 +447,21 @@ where
                 if let Some(previous) = turn.previous {
                     // An error here means the previous item will never be sent,
                     // because its worker stopped: the stage is ending.
-                    let Some(Ok(())) = self.cancel.run_until_cancelled(previous).await else {
+                    let Some(Ok(())) = io.wait("turn", previous).await else {
                         return Ok(());
                     };
                 }
                 done = Some(turn.done);
             }
             if let Some(value) = value
-                && !stage::send(&self.output, value, &self.cancel, stage).await
+                && !io.send(&self.output, value).await
             {
                 return Ok(());
+            }
+            for part in parts {
+                if !io.send(&self.output, part).await {
+                    return Ok(());
+                }
             }
             if let Some(done) = done {
                 // Nobody may be waiting, if this was the last item.
@@ -321,7 +485,29 @@ where
         Some((item, turn))
     }
 
-    async fn run_item(&self, item: I) -> Result<RunResult<O>> {
+    async fn run_item(&self, item: I, io: &mut StageIo) -> Result<RunResult<O>> {
+        let held = (self.job.hold)(item);
+        let (left, right) = match self.try_held(held, io).await? {
+            Tried::Emit(value) => return Ok(RunResult::Emit(value)),
+            Tried::Skip => return Ok(RunResult::Skip),
+            Tried::Stop => return Ok(RunResult::Stop),
+            Tried::Split(left, right) => (left, right),
+        };
+        let mut pending = vec![right, left]; // the next one is the last
+        let mut parts = Vec::new();
+        while let Some(held) = pending.pop() {
+            match self.try_held(held, io).await? {
+                Tried::Emit(value) => parts.push(value),
+                Tried::Skip => {}
+                Tried::Stop => return Ok(RunResult::Stop),
+                Tried::Split(left, right) => pending.extend([right, left]),
+            }
+        }
+        Ok(RunResult::EmitParts(parts))
+    }
+
+    /// Make as many attempts as the retry policy and the error handler allow.
+    async fn try_held(&self, mut held: H, io: &mut StageIo) -> Result<Tried<H, O>> {
         let Settings {
             stage,
             retry_policy,
@@ -331,26 +517,27 @@ where
         } = &self.settings;
         let stage = *stage;
         let max_attempts = retry_policy.max_attempts();
-        let mut held = (self.hold)(item);
         let mut attempt = 1u32;
 
         loop {
-            if let Some(limiter) = rate_limit {
-                let permit = limiter.acquire(1);
-                if self.cancel.run_until_cancelled(permit).await.is_none() {
-                    stage::log_cancelled(stage, "rate_limit");
-                    return Ok(RunResult::Stop);
-                }
+            if let Some(limiter) = rate_limit
+                && io.wait("rate_limit", limiter.acquire(1)).await.is_none()
+            {
+                return Ok(Tried::Stop);
             }
-            let call = (self.call)(&mut held, attempt >= max_attempts);
+            if attempt > 1 {
+                io.count(|c| &c.retries);
+            }
+            let call = (self.job.call)(&mut held, attempt >= max_attempts);
             let error = match self.cancel.run_until_cancelled(call).await {
-                Some(Ok(value)) => return Ok(RunResult::Emit(value)),
+                Some(Ok(value)) => return Ok(Tried::Emit(value)),
                 Some(Err(error)) => error,
                 None => {
                     stage::log_cancelled(stage, "attempt");
-                    return Ok(RunResult::Stop);
+                    return Ok(Tried::Stop);
                 }
             };
+            io.count(|c| &c.errors);
             let retryable = retry_policy.is_retryable(&error);
 
             #[cfg(feature = "tracing")]
@@ -375,8 +562,15 @@ where
                     });
                     log_handler_action(stage, attempt, retryable, &action);
                     match action {
+                        ErrorAction::Default => retryable,
                         ErrorAction::Retry => true,
-                        ErrorAction::Skip => return Ok(RunResult::Skip),
+                        ErrorAction::Skip => {
+                            if !retryable && let Some((left, right)) = (self.job.split)(&held) {
+                                return Ok(Tried::Split(left, right));
+                            }
+                            io.count(|c| &c.skipped);
+                            return Ok(Tried::Skip);
+                        }
                         ErrorAction::Fail(mapped) => {
                             return Err(Error::stage_source(stage, mapped));
                         }
@@ -385,7 +579,13 @@ where
                 None => retryable,
             };
             if !retry {
-                return Err(Error::stage_source(stage, error));
+                if D::ENABLED
+                    && let Some((left, right)) = (self.job.split)(&held)
+                {
+                    return Ok(Tried::Split(left, right));
+                }
+                let wrap = |error| Error::stage_source(stage, error);
+                return self.give_up(held, error, attempt, io, wrap).await;
             }
 
             if attempt >= max_attempts {
@@ -398,7 +598,8 @@ where
                     error = %error,
                     "ragpipe.retry.exhausted"
                 );
-                return Err(Error::retry_exhausted(stage, max_attempts, error));
+                let wrap = |error| Error::retry_exhausted(stage, max_attempts, error);
+                return self.give_up(held, error, attempt, io, wrap).await;
             }
 
             let delay = retry_policy.delay_for(attempt, &error);
@@ -413,12 +614,47 @@ where
                     "ragpipe.retry.sleep"
                 );
                 let sleep = tokio::time::sleep(delay);
-                if self.cancel.run_until_cancelled(sleep).await.is_none() {
-                    stage::log_cancelled(stage, "backoff");
-                    return Ok(RunResult::Stop);
+                if io.wait("backoff", sleep).await.is_none() {
+                    return Ok(Tried::Stop);
                 }
             }
             attempt += 1;
+        }
+    }
+}
+
+impl<I, H, T, O, C, D: DeadLetters<T>> Worker<I, H, T, O, C, D> {
+    /// Hand the item over as a dead letter, or fail the stage.
+    async fn give_up(
+        &self,
+        held: H,
+        error: Error,
+        attempts: u32,
+        io: &mut StageIo,
+        wrap: impl Fn(Error) -> Error,
+    ) -> Result<Tried<H, O>> {
+        if !D::ENABLED {
+            return Err(wrap(error));
+        }
+        let Some(item) = (self.job.release)(held) else {
+            return Err(wrap(error));
+        };
+        let letter = DeadLetter {
+            stage: self.settings.stage,
+            item,
+            error,
+            attempts,
+        };
+        match io
+            .wait("dead_letter", self.job.dead_letters.deliver(letter))
+            .await
+        {
+            Some(Ok(())) => {
+                io.count(|c| &c.dead_letters);
+                Ok(Tried::Skip)
+            }
+            Some(Err(letter)) => Err(wrap(letter.error)),
+            None => Ok(Tried::Stop),
         }
     }
 }
@@ -429,6 +665,7 @@ fn log_handler_action(stage: &'static str, attempt: u32, retryable: bool, action
     #[cfg(feature = "tracing")]
     {
         let name = match action {
+            ErrorAction::Default => return,
             ErrorAction::Retry if retryable => return,
             ErrorAction::Fail(_) if !retryable => return,
             ErrorAction::Retry => "retry",

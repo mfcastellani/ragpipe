@@ -1,6 +1,6 @@
 [package]
 name = "ragpipe"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Streaming-first RAG pipelines in Rust"
 license = "MIT OR Apache-2.0"
@@ -26,6 +26,9 @@ pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 tiktoken-rs = { version = "0.12", optional = true }
 tracing = { version = "0.1", optional = true }
 qdrant-client = { version = "1.20", default-features = false, features = ["serde"], optional = true }
+sqlx = { version = "0.9", default-features = false, features = ["json", "postgres", "runtime-tokio", "tls-rustls-ring-native-roots", "uuid"], optional = true }
+pgvector = { version = "0.4", features = ["sqlx"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2"], optional = true }
 
 [features]
 default = ["tracing"]
@@ -33,9 +36,12 @@ tracing = ["dep:tracing"]
 ndjson = []
 markdown = ["dep:pulldown-cmark"]
 tiktoken = ["dep:tiktoken-rs"]
+openai = ["dep:reqwest"]
 qdrant = ["dep:qdrant-client"]
+pgvector = ["dep:pgvector", "dep:sqlx"]
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["async_tokio"] }
 proptest = "1"
 tokio = { version = "1", features = ["full", "test-util"] }
 
@@ -55,9 +61,30 @@ name = "full_rag_pipeline"
 required-features = ["markdown", "tiktoken"]
 
 [[example]]
+name = "openai"
+required-features = ["markdown", "openai", "tiktoken"]
+
+[[example]]
+name = "pgvector"
+required-features = ["markdown", "pgvector", "tiktoken"]
+
+[[example]]
 name = "qdrant"
 required-features = ["markdown", "qdrant", "tiktoken"]
 
 [[test]]
 name = "qdrant"
 required-features = ["qdrant"]
+
+[[test]]
+name = "pgvector"
+required-features = ["pgvector"]
+
+[[test]]
+name = "openai"
+required-features = ["openai"]
+
+[[bench]]
+name = "ragpipe"
+harness = false
+required-features = ["markdown", "ndjson", "tiktoken"]

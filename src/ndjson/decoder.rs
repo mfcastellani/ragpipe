@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::ndjson::lines::{InvalidLine, LineAction, LineConfig, LineParser};
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::pipe::Pipe;
-use crate::pipeline::stage;
+use crate::pipeline::stage::StageIo;
 
 /// Streaming NDJSON decoder.
 ///
@@ -76,10 +76,10 @@ where
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let name = self.stage_name();
-        let mut parser = LineParser::new(&self.lines, output, cancel.clone(), name);
+        let io = StageIo::new(self.stage_name(), &cancel);
+        let mut parser = LineParser::new(&self.lines, output, io);
 
-        while let Some(chunk) = stage::recv(&mut input, &cancel, name).await {
+        while let Some(chunk) = parser.io.recv(&mut input).await {
             if !parser.feed(&chunk).await? {
                 return Ok(());
             }

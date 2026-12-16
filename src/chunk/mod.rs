@@ -10,6 +10,7 @@
 //! All but the last implement [`Chunker`], turn a [`Document`] into [`Chunk`]s,
 //! and measure size with a [`Tokenizer`].
 
+/// Splitting raw bytes.
 pub mod bytes;
 #[cfg(feature = "markdown")]
 mod markdown;
@@ -18,7 +19,9 @@ mod tokenizer;
 mod window;
 
 use std::collections::HashMap;
+use std::future::{Ready, ready};
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -33,9 +36,10 @@ pub use self::tokenizer::Tiktoken;
 pub use self::tokenizer::{Chars, Tokenizer};
 use crate::document::{Chunk, ChunkId, Document};
 use crate::error::Result;
+use crate::pipeline::adapters_try::{ByRef, TryMapPipe};
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::pipe::Pipe;
-use crate::pipeline::stage;
+use crate::pipeline::stage::{self, StageIo};
 
 /// Where a chunk lies in its document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +56,8 @@ pub struct Span {
 ///
 /// Implementing [`split`](Chunker::split) is enough: every `Chunker` is also a
 /// `Pipe<Document, Chunk>`, with the stage name `"chunker"`. Ids, positions and
-/// metadata are filled in for you.
+/// metadata are filled in for you. That stage has one worker: see [`chunk_with`]
+/// for more.
 pub trait Chunker: Send + Sync {
     /// Split `text` into spans, in order. They may overlap.
     fn split(&self, text: &str) -> Vec<Span>;
@@ -80,12 +85,12 @@ impl<C: Chunker> Pipe<Document, Chunk> for C {
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let name = "chunker";
-        while let Some(document) = stage::recv(&mut input, &cancel, name).await {
+        let mut io = StageIo::new("chunker", &cancel);
+        while let Some(document) = io.recv(&mut input).await {
             let mut started = Instant::now();
             let mut builder = ChunkBuilder::new(&document);
             for span in self.split(&document.text) {
-                if !stage::send(&output, builder.build(span), &cancel, name).await {
+                if !io.send(&output, builder.build(span)).await {
                     return Ok(());
                 }
                 stage::yield_if_slow(started).await;
@@ -94,6 +99,33 @@ impl<C: Chunker> Pipe<Document, Chunk> for C {
         }
         Ok(())
     }
+}
+
+type ChunksFuture = Ready<Result<Vec<Chunk>>>;
+
+/// A stage, also named `"chunker"`, that can chunk several documents in parallel.
+///
+/// Its output is one `Vec` per document, so follow it with `flatten`. Worth it
+/// when chunking is the bottleneck, which `Metrics` shows.
+/// The `changes` stage of [`Incremental`](crate::incremental::Incremental) already
+/// does this.
+///
+/// ```
+/// use ragpipe::chunk::{Chars, chunk_with};
+/// use ragpipe::prelude::*;
+///
+/// let pipeline = chunk_with(TextChunker::new(Chars, 2_000))
+///     .flatten()
+///     .pipe(Batcher::new(64));
+/// let rt = Runtime::new().concurrency_stage("chunker", 4);
+/// # let _ = (rt, pipeline.map(|_| ()));
+/// ```
+pub fn chunk_with<C: Chunker + 'static>(
+    chunker: C,
+) -> TryMapPipe<impl Fn(Arc<Document>) -> ChunksFuture + Send + Sync + 'static, ByRef> {
+    TryMapPipe::by_ref("chunker", move |document: Arc<Document>| {
+        ready(Ok(chunker.chunk(&document)))
+    })
 }
 
 /// Turns the spans of one document into chunks.

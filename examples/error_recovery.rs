@@ -245,8 +245,8 @@ async fn main() -> Result<()> {
                     ErrorAction::Fail(Error::stage(ctx.stage, "critical error - aborting"))
                 }
                 _ => {
-                    // Default: let retry policy handle it
-                    ErrorAction::Retry
+                    // Let the retry policy handle it
+                    ErrorAction::Default
                 }
             }
         })
@@ -258,9 +258,7 @@ async fn main() -> Result<()> {
     println!("🔄 Starting pipeline...\n");
 
     let rt = Runtime::new().buffer(16);
-    let (tx, mut rx, _cancel, handle) = rt.spawn(pipeline);
-
-    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let (tx, _cancel, handle) = rt.spawn_sink(pipeline);
 
     tx.send(())
         .await
@@ -268,8 +266,7 @@ async fn main() -> Result<()> {
     drop(tx);
 
     // Wait for pipeline to complete (will fail due to critical error)
-    let result = handle.await.unwrap();
-    drain.await.map_err(Error::Join)?;
+    let result = handle.await?;
 
     // Show results
     println!("\n📋 Results:");

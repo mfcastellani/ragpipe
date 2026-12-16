@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use ragpipe::error::Result;
+use ragpipe::document::Document;
+use ragpipe::error::{Error, Result};
 use ragpipe::pipeline::chain::PipeExt;
 use ragpipe::pipeline::runtime::Runtime;
 use ragpipe::source::fs::FsSource;
@@ -23,10 +24,10 @@ async fn fs_source_nonexistent_file() {
     assert!(result.is_err(), "should fail on nonexistent file");
 
     let err = result.unwrap_err();
+    assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
     let msg = format!("{err}");
-    // Should contain IO error information
     assert!(
-        msg.contains("io error") || msg.contains("No such file"),
+        msg.contains("/nonexistent/path/that/does/not/exist.txt"),
         "error message: {msg}"
     );
 }
@@ -52,7 +53,7 @@ async fn fs_source_directory_instead_of_file() {
     let err = result.unwrap_err();
     let msg = format!("{err}");
     assert!(
-        msg.contains("io error") || msg.contains("Is a directory"),
+        msg.contains(&*dir.to_string_lossy()),
         "error message: {msg}"
     );
 }
@@ -116,4 +117,13 @@ async fn fs_source_large_file() -> Result<()> {
 
     let _ = std::fs::remove_file(&path);
     Ok(())
+}
+
+#[tokio::test]
+async fn documents_lose_their_byte_order_mark() {
+    let path = std::env::temp_dir().join("ragpipe_bom_test.md");
+    std::fs::write(&path, "\u{feff}# Title\n\n\u{feff}body").unwrap();
+    let document = Document::from_file(&path).await.unwrap();
+    assert_eq!(document.text, "# Title\n\n\u{feff}body");
+    let _ = std::fs::remove_file(&path);
 }

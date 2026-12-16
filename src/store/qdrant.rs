@@ -20,20 +20,24 @@
 //! other fields of [`Chunk`]. Document metadata is under `metadata`, so filter
 //! on keys such as `metadata.lang`.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use qdrant_client::qdrant::point_id::PointIdOptions;
+use qdrant_client::qdrant::points_selector::PointsSelectorOneOf;
+use qdrant_client::qdrant::points_update_operation::{Operation, OverwritePayload};
 use qdrant_client::qdrant::vectors_config::Config;
 use qdrant_client::qdrant::{
-    Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, DeletePointsBuilder,
-    Distance, FieldType, Filter, PointStruct, QueryPointsBuilder, ScoredPoint, UpsertPointsBuilder,
-    VectorParamsBuilder,
+    self, Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
+    DeletePointsBuilder, Distance, FieldType, Filter, PointId, PointStruct, PointsIdsList,
+    PointsUpdateOperation, QueryPointsBuilder, ScoredPoint, ScrollPoints, ScrollPointsBuilder,
+    UpdateBatchPointsBuilder, UpsertPointsBuilder, VectorParamsBuilder,
 };
 use qdrant_client::{Payload, Qdrant, QdrantError};
 use serde_json::{Map, Value};
 
-use crate::document::{Chunk, EmbeddedChunk};
+use crate::document::{Chunk, ChunkId, EmbeddedChunk};
 use crate::error::{Error, Result};
 use crate::store::{ScoredChunk, VectorStore};
 
@@ -82,10 +86,12 @@ impl QdrantStore {
         }
     }
 
+    /// The official client, for everything the store leaves out.
     pub fn client(&self) -> &Qdrant {
         &self.client
     }
 
+    /// The collection name.
     pub fn collection(&self) -> &str {
         &self.collection
     }
@@ -219,23 +225,110 @@ impl VectorStore for QdrantStore {
         Ok(())
     }
 
+    async fn document_chunks(&self, document_id: &str) -> Result<Vec<Chunk>> {
+        let of_document = Condition::matches("document_id", document_id.to_owned());
+        let request = ScrollPointsBuilder::new(&self.collection)
+            .filter(Filter::must([of_document]))
+            .limit(500)
+            .with_payload(true);
+        let mut chunks = Vec::new();
+        let mut offset = None;
+        loop {
+            let mut page: ScrollPoints = request.clone().build();
+            page.offset = offset;
+            let page = self.client.scroll(page).await.map_err(Error::external)?;
+            for point in page.result {
+                chunks.push(chunk(point.id, point.payload)?);
+            }
+            offset = page.next_page_offset;
+            if offset.is_none() {
+                return Ok(chunks);
+            }
+        }
+    }
+
+    async fn update(&self, chunks: &[Chunk]) -> Result<()> {
+        // One operation per chunk, so keep requests to a reasonable size.
+        for chunks in chunks.chunks(500) {
+            let overwrite = |chunk: &Chunk| {
+                Ok(PointsUpdateOperation {
+                    operation: Some(Operation::OverwritePayload(OverwritePayload {
+                        // By filter, because a missing id would be an error.
+                        points_selector: Some(
+                            PointsSelectorOneOf::Filter(Filter::must([Condition::has_id([chunk
+                                .id
+                                .to_string()])]))
+                            .into(),
+                        ),
+                        payload: payload(chunk)?.into(),
+                        ..Default::default()
+                    })),
+                })
+            };
+            let operations = chunks.iter().map(overwrite).collect::<Result<Vec<_>>>()?;
+            let request = UpdateBatchPointsBuilder::new(&self.collection, operations).wait(true);
+            self.client
+                .update_points_batch(request)
+                .await
+                .map_err(Error::external)?;
+        }
+        Ok(())
+    }
+
+    async fn delete(&self, ids: &[ChunkId]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let request = DeletePointsBuilder::new(&self.collection)
+            .points(point_ids(ids))
+            .wait(true);
+        self.client
+            .delete_points(request)
+            .await
+            .map_err(Error::external)?;
+        Ok(())
+    }
+
     async fn search(&self, embedding: &[f32], limit: usize) -> Result<Vec<ScoredChunk>> {
         self.search_filtered(embedding, limit, Filter::default())
             .await
     }
 }
 
+fn point_ids(ids: &[ChunkId]) -> PointsIdsList {
+    PointsIdsList {
+        ids: ids.iter().map(|id| id.to_string().into()).collect(),
+    }
+}
+
 fn point(item: &EmbeddedChunk) -> Result<PointStruct> {
-    let mut payload = match serde_json::to_value(&item.chunk).map_err(Error::external)? {
+    Ok(PointStruct::new(
+        item.chunk.id.to_string(),
+        item.embedding.clone(),
+        payload(&item.chunk)?,
+    ))
+}
+
+fn payload(chunk: &Chunk) -> Result<Payload> {
+    let mut payload = match serde_json::to_value(chunk).map_err(Error::external)? {
         Value::Object(payload) => payload,
         _ => unreachable!("a struct serializes to an object"),
     };
     payload.remove("id"); // it is the point id
-    Ok(PointStruct::new(
-        item.chunk.id.to_string(),
-        item.embedding.clone(),
-        Payload::from(payload),
-    ))
+    Ok(Payload::from(payload))
+}
+
+/// The inverse of `point`, without the vector.
+fn chunk(id: Option<PointId>, payload: HashMap<String, qdrant::Value>) -> Result<Chunk> {
+    let id = match id.and_then(|id| id.point_id_options) {
+        Some(PointIdOptions::Uuid(id)) => id,
+        Some(PointIdOptions::Num(id)) => id.to_string(),
+        None => String::new(),
+    };
+    let mut fields = Map::from(Payload::from(payload));
+    fields.insert("id".to_owned(), id.clone().into());
+    serde_json::from_value(fields.into())
+        .map_err(|e| Error::Message(format!("Qdrant point {id:?} is not a ragpipe chunk: {e}")))
 }
 
 /// Read a point returned by a query made through [`QdrantStore::client`].
@@ -243,17 +336,10 @@ fn point(item: &EmbeddedChunk) -> Result<PointStruct> {
 /// The query must ask for the payload. Fails if the point was not written by a
 /// [`QdrantStore`].
 pub fn scored_chunk(point: ScoredPoint) -> Result<ScoredChunk> {
-    let score = point.score;
-    let id = match point.id.and_then(|id| id.point_id_options) {
-        Some(PointIdOptions::Uuid(id)) => id,
-        Some(PointIdOptions::Num(id)) => id.to_string(),
-        None => String::new(),
-    };
-    let mut fields = Map::from(Payload::from(point.payload));
-    fields.insert("id".to_owned(), id.clone().into());
-    let chunk: Chunk = serde_json::from_value(fields.into())
-        .map_err(|e| Error::Message(format!("Qdrant point {id:?} is not a ragpipe chunk: {e}")))?;
-    Ok(ScoredChunk { chunk, score })
+    Ok(ScoredChunk {
+        score: point.score,
+        chunk: chunk(point.id, point.payload)?,
+    })
 }
 
 /// Whether trying again may help: the server is unreachable, overloaded or too

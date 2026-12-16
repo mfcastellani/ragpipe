@@ -104,3 +104,25 @@ async fn valid_records_before_a_bad_line_are_processed() {
     let err = handle.await.unwrap().unwrap_err().to_string();
     assert!(err.contains("line 3"), "{err}");
 }
+
+#[tokio::test]
+async fn a_byte_order_mark_is_ignored() {
+    let path = std::env::temp_dir().join("ragpipe_bom_test.ndjson");
+    let source = || NdjsonSource::<Row>::from_file(path.to_string_lossy()).read_chunk_bytes(1);
+    std::fs::write(&path, "\u{feff}{\"id\":1,\"name\":\"a\"}\r\n").unwrap();
+    assert_eq!(run_source(source()).await.unwrap().len(), 1);
+    std::fs::write(&path, "\u{feff}").unwrap();
+    assert!(run_source(source()).await.unwrap().is_empty());
+    // Only at the start of the file.
+    let twice = "{\"id\":1,\"name\":\"a\"}\n\u{feff}{\"id\":2,\"name\":\"b\"}\n";
+    std::fs::write(&path, twice).unwrap();
+    assert!(run_source(source()).await.is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn errors_name_the_file() {
+    let source = NdjsonSource::<Row>::from_file("missing.ndjson");
+    let error = run_source(source).await.unwrap_err().to_string();
+    assert!(error.contains("missing.ndjson"), "{error}");
+}

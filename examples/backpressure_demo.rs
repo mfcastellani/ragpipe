@@ -141,9 +141,7 @@ async fn run_with_buffer(buffer_size: usize, item_count: usize, delay_ms: u64) -
     let pipeline = source.pipe(sink);
 
     let rt = Runtime::new().buffer(buffer_size);
-    let (tx, mut rx, _cancel, handle) = rt.spawn(pipeline);
-
-    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let (tx, _cancel, handle) = rt.spawn_sink(pipeline);
 
     let start = Instant::now();
     tx.send(())
@@ -165,7 +163,6 @@ async fn run_with_buffer(buffer_size: usize, item_count: usize, delay_ms: u64) -
 
     drop(tx);
     handle.await??;
-    drain.await.map_err(Error::Join)?;
 
     let elapsed = start.elapsed();
 

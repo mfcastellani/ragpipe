@@ -6,8 +6,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::mpsc::Sender;
 
 use crate::error::{Error, Result};
-use crate::pipeline::cancel::CancelToken;
-use crate::pipeline::stage;
+use crate::pipeline::stage::StageIo;
 
 const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
 
@@ -19,6 +18,7 @@ pub struct InvalidLine<'a> {
     pub line_number: u64,
     /// Raw content. Cut at `max_line_bytes` if the line was too long.
     pub line: &'a [u8],
+    /// What is wrong with it.
     pub error: &'a Error,
 }
 
@@ -53,8 +53,7 @@ impl Default for LineConfig {
 pub(crate) struct LineParser<'a, T> {
     config: &'a LineConfig,
     output: Sender<T>,
-    cancel: CancelToken,
-    stage: &'static str,
+    pub io: StageIo,
     /// Start of the current line, from previous chunks.
     partial: Vec<u8>,
     line_number: u64,
@@ -66,17 +65,11 @@ impl<'a, T> LineParser<'a, T>
 where
     T: DeserializeOwned + Send + 'static,
 {
-    pub fn new(
-        config: &'a LineConfig,
-        output: Sender<T>,
-        cancel: CancelToken,
-        stage: &'static str,
-    ) -> Self {
+    pub fn new(config: &'a LineConfig, output: Sender<T>, io: StageIo) -> Self {
         Self {
             config,
             output,
-            cancel,
-            stage,
+            io,
             partial: Vec::new(),
             line_number: 1,
             discarding: false,
@@ -98,7 +91,7 @@ where
 
     /// Process a last line that has no trailing newline.
     pub async fn finish(mut self) -> Result<()> {
-        if !self.partial.is_empty() {
+        if !self.line().is_empty() {
             self.end_line().await?;
         }
         Ok(())
@@ -137,13 +130,23 @@ where
         self.line_number += 1;
 
         match item {
-            Some(item) => Ok(stage::send(&self.output, item, &self.cancel, self.stage).await),
+            Some(item) => Ok(self.io.send(&self.output, item).await),
             None => Ok(true),
         }
     }
 
+    /// The current line, without the byte order mark that some Windows programs
+    /// put at the start of a file.
+    fn line(&self) -> &[u8] {
+        match self.partial.strip_prefix(b"\xEF\xBB\xBF") {
+            Some(line) if self.line_number == 1 => line,
+            _ => &self.partial,
+        }
+    }
+
     fn parse_line(&self) -> Result<Option<T>> {
-        let line = self.partial.strip_suffix(b"\r").unwrap_or(&self.partial);
+        let line = self.line();
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() && self.config.allow_empty_lines {
             return Ok(None);
         }

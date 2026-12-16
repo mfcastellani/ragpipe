@@ -1,20 +1,30 @@
+use std::path::Path;
+
 use thiserror::Error;
 
+/// What every fallible function of this crate returns.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Why a stage or a pipeline failed.
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum Error {
+    /// A fixed message. Build it with [`Error::pipeline`].
     #[error("pipeline error: {context}")]
-    Pipeline { context: &'static str },
+    Pipeline {
+        /// What went wrong.
+        context: &'static str,
+    },
 
+    /// Reading a file failed.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// A task panicked or was aborted.
     #[error("task join error: {0}")]
     Join(#[from] tokio::task::JoinError),
 
-    // Leaf error used when we only have a string message.
+    /// Any other message.
     #[error("{0}")]
     Message(String),
 
@@ -32,23 +42,37 @@ pub enum Error {
     #[error("{0}")]
     External(#[source] Box<dyn std::error::Error + Send + Sync>),
 
+    /// A stage gave up without using all its attempts.
     #[error("stage `{stage}` error: {source}")]
     Stage {
+        /// The stage that failed.
         stage: &'static str,
+        /// Why it failed.
         #[source]
         source: Box<Error>,
     },
 
+    /// Every attempt of a stage failed.
     #[error("stage `{stage}` exhausted retries after {attempts} attempts: {source}")]
     RetryExhausted {
+        /// The stage that failed.
         stage: &'static str,
+        /// How many attempts were made.
         attempts: u32,
+        /// The error of the last attempt.
         #[source]
         source: Box<Error>,
     },
 }
 
+/// Say which file an error is about, keeping its kind so that callers can still
+/// match on e.g. `NotFound`.
+pub(crate) fn io_error_at(path: &Path, error: std::io::Error) -> Error {
+    std::io::Error::new(error.kind(), format!("{}: {error}", path.display())).into()
+}
+
 impl Error {
+    /// An error with a fixed message.
     pub fn pipeline(context: &'static str) -> Self {
         Self::Pipeline { context }
     }
@@ -97,6 +121,7 @@ impl Error {
         }
     }
 
+    /// Attach the error of the last attempt of a stage.
     pub fn retry_exhausted(stage: &'static str, attempts: u32, source: Error) -> Self {
         Self::RetryExhausted {
             stage,

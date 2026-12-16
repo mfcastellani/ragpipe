@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, Sender};
 use tokio::task::JoinSet;
 #[cfg(feature = "tracing")]
 use tracing::Instrument;
@@ -13,10 +13,12 @@ use crate::pipeline::adapters::{FilterPipe, FlattenPipe, InspectPipe, MapPipe};
 use crate::pipeline::adapters_try::{ByRef, TryMapPipe};
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::config::STAGE_CONFIG;
-use crate::pipeline::pipe::Pipe;
+use crate::pipeline::dead_letter::DeadLetter;
+use crate::pipeline::pipe::{Pipe, StageInfo};
 use crate::pipeline::rate_limit::RateLimiter;
 use crate::pipeline::retry::{ErrorAction, ErrorContext, RetryPolicy};
 
+/// Two stages, one feeding the other. Created by the methods of [`PipeExt`].
 pub struct Chain<A, B, M> {
     // Shared because the upstream half runs on its own task.
     a: Arc<A>,
@@ -25,6 +27,7 @@ pub struct Chain<A, B, M> {
 }
 
 impl<A, B, M> Chain<A, B, M> {
+    /// Send the output of `a` to `b`.
     pub fn new(a: A, b: B) -> Self {
         Self {
             a: Arc::new(a),
@@ -35,7 +38,7 @@ impl<A, B, M> Chain<A, B, M> {
 }
 
 /// Options for the last stage, when it is a `try_map` or `try_map_ref`.
-impl<A, F, K, M> Chain<A, TryMapPipe<F, K>, M> {
+impl<A, F, K, D, M> Chain<A, TryMapPipe<F, K, D>, M> {
     /// See [`TryMapPipe::with_retry`].
     pub fn with_retry(mut self, policy: RetryPolicy) -> Self {
         self.b = self.b.with_retry(policy);
@@ -62,6 +65,18 @@ impl<A, F, K, M> Chain<A, TryMapPipe<F, K>, M> {
         self.b = self.b.ordered();
         self
     }
+
+    /// See [`TryMapPipe::dead_letters`].
+    pub fn dead_letters<T>(
+        self,
+        channel: Sender<DeadLetter<T>>,
+    ) -> Chain<A, TryMapPipe<F, K, Sender<DeadLetter<T>>>, M> {
+        Chain {
+            a: self.a,
+            b: self.b.dead_letters(channel),
+            _m: PhantomData,
+        }
+    }
 }
 
 #[async_trait]
@@ -75,6 +90,12 @@ where
 {
     fn stage_name(&self) -> &'static str {
         "chain"
+    }
+
+    fn stages(&self) -> Vec<StageInfo> {
+        let mut stages = self.a.stages();
+        stages.extend(self.b.stages());
+        stages
     }
 
     async fn process(
@@ -91,6 +112,16 @@ where
         // Cancelled if downstream fails. Being a child token, it leaves stages
         // further downstream free to finish the items they already have.
         let upstream_cancel = cancel.child_token();
+
+        // Stages are known from the last to the first. A nested chain, named
+        // "chain", registers its own.
+        if let Some(metrics) = &config.metrics {
+            for stage in [self.b.stage_name(), self.a.stage_name()] {
+                if stage != "chain" {
+                    metrics.counters(stage);
+                }
+            }
+        }
 
         let a = Arc::clone(&self.a);
         let left_cancel = upstream_cancel.clone();
@@ -144,11 +175,13 @@ where
     }
 }
 
+/// The methods that build pipelines, available on every [`Pipe`].
 pub trait PipeExt<I, O>: Pipe<I, O> + Sized
 where
     I: Send + 'static,
     O: Send + 'static,
 {
+    /// Send the output of this stage to `next`.
     fn pipe<N, P2>(self, next: P2) -> Chain<Self, P2, O>
     where
         N: Send + 'static,
@@ -158,6 +191,7 @@ where
         Chain::new(self, next)
     }
 
+    /// Transform each item with `f`.
     fn map<N, F>(self, f: F) -> Chain<Self, MapPipe<F>, O>
     where
         N: Send + 'static,
@@ -167,6 +201,7 @@ where
         Chain::new(self, MapPipe(f))
     }
 
+    /// Keep only the items for which `pred` returns `true`.
     fn filter<F>(self, pred: F) -> Chain<Self, FilterPipe<F>, O>
     where
         F: Fn(&O) -> bool + Send + Sync + 'static,
@@ -175,6 +210,7 @@ where
         Chain::new(self, FilterPipe(pred))
     }
 
+    /// Call `f` with each item, and pass the item on.
     fn inspect<F>(self, f: F) -> Chain<Self, InspectPipe<F>, O>
     where
         F: Fn(&O) + Send + Sync + 'static,

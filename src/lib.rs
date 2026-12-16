@@ -32,6 +32,17 @@
 //!
 //! ## Getting Started
 //!
+//! Enable the [features](#feature-flags) you use:
+//!
+//! ```toml
+//! [dependencies]
+//! ragpipe = { version = "0.5", features = ["markdown", "tiktoken", "openai", "qdrant"] }
+//! tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+//! ```
+//!
+//! The [guides](https://github.com/mfcastellani/ragpipe/blob/main/README.md#documentation) explain
+//! each part in more depth, and there are [runnable examples](https://github.com/mfcastellani/ragpipe/blob/main/examples/README.md).
+//!
 //! Files in, embedded chunks out:
 //!
 //! ```no_run
@@ -39,20 +50,20 @@
 //! use std::time::Duration;
 //!
 //! use ragpipe::chunk::Chars;
-//! use ragpipe::document::Chunk;
-//! use ragpipe::pipeline::adapters_try::TryMapPipe;
 //! use ragpipe::prelude::*;
 //!
-//! # async fn embed_batch(_: &[Chunk]) -> ragpipe::error::Result<Vec<EmbeddedChunk>> { todo!() }
-//! # async fn store(_: Vec<EmbeddedChunk>) -> ragpipe::error::Result<()> { todo!() }
-//! #[tokio::main]
-//! async fn main() -> ragpipe::error::Result<()> {
+//! async fn ingest(
+//!     embedder: impl Embedder + 'static, // such as OpenAiEmbedder
+//!     store: impl VectorStore + 'static, // such as QdrantStore or PgVectorStore
+//! ) -> ragpipe::error::Result<()> {
 //!     let pipeline = TryMapPipe::new("load", Document::from_file::<PathBuf>)
 //!         .pipe(TextChunker::new(Chars, 2_000).overlap(200))
 //!         .pipe(Batcher::new(64).max_weight(30_000, |chunk: &Chunk| chunk.size))
-//!         .try_map_ref("embed", |batch| async move { embed_batch(&batch).await })
-//!         .with_rate_limit(RateLimiter::new(500, Duration::from_secs(60)))
-//!         .try_map("store", |batch| async move { store(batch).await });
+//!         .pipe(
+//!             embed_with(embedder)
+//!                 .with_rate_limit(RateLimiter::new(500, Duration::from_secs(60))),
+//!         )
+//!         .pipe(upsert_into(store));
 //!
 //!     let rt = Runtime::new().concurrency_stage("embed", 8);
 //!     let (tx, _cancel, handle) = rt.spawn_sink(pipeline);
@@ -66,8 +77,10 @@
 //! }
 //! ```
 //!
-//! See [`document`] for the data types, [`chunk`] for the chunkers and [`store`]
-//! for vector stores.
+//! See [`document`] for the data types, [`chunk`] for the chunkers, [`embed`] for
+//! embedding models and [`store`] for vector stores. [`incremental`] embeds
+//! only what changed, and [`Metrics`](pipeline::metrics::Metrics) shows what each
+//! stage does.
 //!
 //! The same model works on raw bytes:
 //!
@@ -181,7 +194,7 @@
 //!         if matches!(ctx.error, ragpipe::error::Error::Pipeline { context: "fatal" }) {
 //!             ErrorAction::Fail(ragpipe::error::Error::stage(ctx.stage, "fail-fast"))
 //!         } else {
-//!             ErrorAction::Retry
+//!             ErrorAction::Default
 //!         }
 //!     });
 //! # let _ = pipeline;
@@ -241,12 +254,14 @@
 //!
 //! `try_map` and `try_map_ref` support `.on_error(...)` for per-item behavior:
 //!
-//! - `ErrorAction::Retry`: retry the current item (bounded by `max_attempts`)
+//! - `ErrorAction::Default`: let the retry policy decide, as without a handler
+//! - `ErrorAction::Retry`: retry the current item (bounded by `max_attempts`),
+//!   even if `retry_if` would not
 //! - `ErrorAction::Skip`: drop the current item and continue
 //! - `ErrorAction::Fail(err)`: fail the stage immediately with `err`
 //!
-//! If a handler is set, its action overrides the policy's default retry/fail
-//! decision. `max_attempts` is still enforced.
+//! If a handler is set, its action replaces the policy's decision. `max_attempts`
+//! is still enforced.
 //!
 //! Wrap errors from other crates with [`Error::external`](error::Error::external)
 //! and inspect them with [`Error::downcast_ref`](error::Error::downcast_ref), for
@@ -331,8 +346,9 @@
 //!
 //! **Note**: output ordering is **not** preserved when `workers > 1`, unless the
 //! stage is marked with `.ordered()`.
-//! Concurrency has no effect on `map`, `filter`, `inspect`, or custom
-//! [`Pipe`] implementations.
+//! Other stages always have one worker. Settings that apply to no stage are
+//! ignored, with a `ragpipe.setting.unused` warning in the traces. To chunk
+//! documents in parallel, see [`chunk::chunk_with`].
 //!
 //! ---
 //!
@@ -456,17 +472,19 @@
 //! `ragpipe` emits structured spans/events such as `ragpipe.stage`,
 //! `ragpipe.retry.attempt_failed`, `ragpipe.retry.sleep`,
 //! `ragpipe.retry.exhausted`, `ragpipe.error_handler.action`,
-//! `ragpipe.downstream.closed`, and `ragpipe.cancelled`.
+//! `ragpipe.downstream.closed`, `ragpipe.setting.unused` and `ragpipe.cancelled`.
 //!
 //! ---
 //!
 //! ## Feature Flags
 //!
-//! - `tracing` *(default)*: enables optional tracing spans/logging.
+//! - `tracing` *(default)*: enables tracing spans and events.
 //! - `markdown`: enables `chunk::MarkdownChunker`.
 //! - `tiktoken`: enables `chunk::Tiktoken`, the OpenAI tokenizers.
+//! - `openai`: enables `embed::openai::OpenAiEmbedder`.
 //! - `qdrant`: enables `store::qdrant::QdrantStore`.
-//! - `ndjson`: enables NDJSON streaming decoder `ndjson::NdjsonDecoder`.
+//! - `pgvector`: enables `store::pgvector::PgVectorStore`.
+//! - `ndjson`: enables `source::ndjson::NdjsonSource` and `ndjson::NdjsonDecoder`.
 //!
 //! ---
 //!
@@ -486,10 +504,16 @@
 //! [`Pipe`]: pipeline::pipe::Pipe
 //! [`CancelToken`]: pipeline::cancel::CancelToken
 
-// Public modules
+#![warn(missing_docs)]
+// Shows on docs.rs which feature each item needs.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 pub mod chunk;
 pub mod document;
+pub mod embed;
+/// The error type.
 pub mod error;
+pub mod incremental;
 #[cfg(feature = "ndjson")]
 pub mod ndjson;
 pub mod pipeline;
@@ -501,11 +525,17 @@ pub mod store;
     doctest,
     feature = "markdown",
     feature = "tiktoken",
-    feature = "qdrant"
+    feature = "openai",
+    feature = "qdrant",
+    feature = "pgvector"
 ))]
 mod markdown_docs {
     #[doc = include_str!("../README.md")]
     struct Readme;
+    #[doc = include_str!("../docs/embeddings.md")]
+    struct Embeddings;
+    #[doc = include_str!("../docs/incremental.md")]
+    struct IncrementalIngestion;
     #[doc = include_str!("../docs/stores.md")]
     struct Stores;
 }
@@ -515,11 +545,15 @@ pub mod prelude {
 
     pub use crate::chunk::{Chunker, TextChunker, TokenChunker};
     pub use crate::document::{Chunk, Document, EmbeddedChunk};
+    pub use crate::embed::{Embedder, embed_with};
+    pub use crate::incremental::Incremental;
+    pub use crate::pipeline::adapters_try::TryMapPipe;
     pub use crate::pipeline::batch::Batcher;
     pub use crate::pipeline::cancel::CancelToken;
     pub use crate::pipeline::chain::PipeExt;
+    pub use crate::pipeline::metrics::Metrics;
     pub use crate::pipeline::rate_limit::RateLimiter;
-    pub use crate::pipeline::retry::RetryPolicy;
+    pub use crate::pipeline::retry::{ErrorAction, RetryPolicy};
     pub use crate::pipeline::runtime::Runtime;
-    pub use crate::store::VectorStore;
+    pub use crate::store::{VectorStore, upsert_into};
 }

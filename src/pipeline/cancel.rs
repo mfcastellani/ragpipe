@@ -9,10 +9,12 @@ use tokio_util::sync::CancellationToken;
 pub struct CancelToken(CancellationToken);
 
 impl CancelToken {
+    /// Ask every stage to stop.
     pub fn cancel(&self) {
         self.0.cancel();
     }
 
+    /// Whether [`cancel`](Self::cancel) was called.
     pub fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
     }

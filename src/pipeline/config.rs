@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::pipeline::metrics::Metrics;
+
 #[derive(Clone, Default)]
 pub(crate) struct StageConfig {
     pub buffers: Arc<HashMap<&'static str, usize>>,
     pub concurrencies: Arc<HashMap<&'static str, usize>>,
+    pub metrics: Option<Metrics>,
 }
 
 impl StageConfig {

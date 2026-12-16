@@ -228,3 +228,42 @@ async fn try_map_ref_concurrency_stage() -> Result<()> {
     assert_eq!(items, vec![4, 5, 5, 5]); // "rust"=4, "hello"=5, "world"=5, "async"=5
     Ok(())
 }
+
+#[tokio::test]
+async fn buffer_stage_applies_to_the_first_stage() {
+    use ragpipe::pipeline::adapters_try::TryMapPipe;
+
+    let first = || TryMapPipe::new("first", |n: u32| async move { Ok(n) });
+    let rt = Runtime::new().buffer(32).buffer_stage("first", 2);
+    let (tx, _rx, _cancel, _handle) = rt.spawn(first());
+    assert_eq!(tx.max_capacity(), 2);
+    let (tx, _rx, _cancel, _handle) = rt.spawn(first().map(|n| n).map(|n| n));
+    assert_eq!(tx.max_capacity(), 2);
+    let (tx, _rx, _cancel, _handle) = rt.spawn(first().map(|n| n).pipe(first()));
+    assert_eq!(tx.max_capacity(), 2);
+}
+
+#[tokio::test]
+async fn chunk_with_uses_workers_and_matches_the_chunker() {
+    use ragpipe::chunk::{Chars, chunk_with};
+    use ragpipe::prelude::*;
+
+    let documents: Vec<_> = (0..50)
+        .map(|i| Document::new(format!("{i}"), format!("Document {i}. ").repeat(20)))
+        .collect();
+    let chunker = || TextChunker::new(Chars, 40).overlap(10);
+    let expected: Vec<_> = documents.iter().flat_map(|d| chunker().chunk(d)).collect();
+    let rt = Runtime::new().concurrency_stage("chunker", 4);
+    let (tx, mut rx, _cancel, handle) = rt.spawn(chunk_with(chunker()).ordered().flatten());
+    tokio::spawn(async move {
+        for document in documents {
+            tx.send(document).await.unwrap();
+        }
+    });
+    let mut chunks = Vec::new();
+    while let Some(chunk) = rx.recv().await {
+        chunks.push(chunk);
+    }
+    handle.await.unwrap().unwrap();
+    assert_eq!(chunks, expected);
+}

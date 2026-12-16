@@ -50,11 +50,13 @@ impl RetryPolicy {
         self
     }
 
+    /// Delay before the first retry (default 25 ms). It doubles on each one.
     pub fn base_delay(mut self, base_delay: Duration) -> Self {
         self.base_delay = base_delay;
         self
     }
 
+    /// Longest delay between attempts (default 5 s).
     pub fn max_delay(mut self, max_delay: Duration) -> Self {
         self.max_delay = max_delay;
         self
@@ -70,6 +72,7 @@ impl RetryPolicy {
         self
     }
 
+    /// Retry the errors for which `predicate` returns `true`.
     pub fn retry_if<F>(mut self, predicate: F) -> Self
     where
         F: Fn(&Error) -> bool + Send + Sync + 'static,
@@ -91,6 +94,7 @@ impl RetryPolicy {
         self
     }
 
+    /// Attempts allowed per item, the first one included.
     pub fn max_attempts(&self) -> u32 {
         self.max_attempts
     }
@@ -142,17 +146,26 @@ fn random_up_to(max: Duration) -> Duration {
     Duration::from_nanos(random % nanos.saturating_add(1))
 }
 
+/// An attempt that failed, for a handler to decide about.
 #[derive(Debug)]
 pub struct ErrorContext<'a> {
+    /// The stage that failed.
     pub stage: &'static str,
+    /// The number of this attempt, from 1.
     pub attempt: u32,
+    /// How many attempts the retry policy allows.
     pub max_attempts: u32,
+    /// Why it failed.
     pub error: &'a Error,
 }
 
+/// What to do about a failed attempt.
 #[derive(Debug)]
 pub enum ErrorAction {
-    /// Retry the current item, bounded by [`RetryPolicy::max_attempts`].
+    /// Do what would happen without a handler: the retry policy decides.
+    Default,
+    /// Retry the current item even if [`RetryPolicy::retry_if`] would not, bounded
+    /// by [`RetryPolicy::max_attempts`].
     Retry,
     /// Drop the current item and continue processing subsequent items.
     Skip,
@@ -160,9 +173,11 @@ pub enum ErrorAction {
     Fail(Error),
 }
 
+/// The closure given to `on_error`.
 pub struct ErrorHandler(BoxErrorHandler);
 
 impl ErrorHandler {
+    /// Wrap a closure.
     pub fn new<F>(f: F) -> Self
     where
         F: for<'a> Fn(ErrorContext<'a>) -> ErrorAction + Send + Sync + 'static,

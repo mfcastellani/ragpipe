@@ -24,19 +24,21 @@
 - ✅ batching by count, weight or time
 - ✅ ordered concurrency and rate limiting
 
-## v0.4 (in progress): end to end
+## v0.4: end to end
 
 - ✅ `VectorStore` trait
 - ✅ Qdrant (`qdrant` feature)
-- `Embedder` trait
-- OpenAI-compatible embedding provider (`openai` feature)
-- Postgres with pgvector (`pgvector` feature)
+- ✅ `Embedder` trait
+- ✅ OpenAI-compatible embedding provider (`openai` feature)
+- ✅ Postgres with pgvector (`pgvector` feature)
 
-## v0.5: production
+## v0.5: production, and the first release on crates.io
 
-- incremental ingestion, checkpoints and resume
-- dead-letter output
-- metrics and benchmarks
+- ✅ incremental ingestion, which also resumes interrupted runs
+- ✅ dead letters
+- ✅ metrics and benchmarks
+- ✅ embedding again when the model changes
+- ✅ isolating the bad items of a batch
 
 ## Later
 

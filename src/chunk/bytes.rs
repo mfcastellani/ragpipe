@@ -5,7 +5,7 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use crate::error::Result;
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::pipe::Pipe;
-use crate::pipeline::stage;
+use crate::pipeline::stage::StageIo;
 
 /// Longest UTF-8 encoding of one character.
 const MAX_CHAR_BYTES: usize = 4;
@@ -88,10 +88,10 @@ impl Pipe<Bytes, Bytes> for ByteChunker {
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let name = self.stage_name();
+        let mut io = StageIo::new(self.stage_name(), &cancel);
         let mut pending = Bytes::new();
 
-        while let Some(data) = stage::recv(&mut input, &cancel, name).await {
+        while let Some(data) = io.recv(&mut input).await {
             pending = if pending.is_empty() {
                 data
             } else {
@@ -101,7 +101,7 @@ impl Pipe<Bytes, Bytes> for ByteChunker {
                 joined.freeze()
             };
             while let Some(chunk) = self.next_chunk(&mut pending, self.per_message) {
-                if !stage::send(&output, chunk, &cancel, name).await {
+                if !io.send(&output, chunk).await {
                     return Ok(());
                 }
             }
@@ -109,7 +109,7 @@ impl Pipe<Bytes, Bytes> for ByteChunker {
 
         // After cancellation `send` refuses the leftovers.
         while let Some(chunk) = self.next_chunk(&mut pending, true) {
-            if !stage::send(&output, chunk, &cancel, name).await {
+            if !io.send(&output, chunk).await {
                 break;
             }
         }

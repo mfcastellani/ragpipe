@@ -117,11 +117,7 @@ async fn main() -> Result<()> {
         .pipe(sink);
 
     let rt = Runtime::new().buffer(16);
-    let (tx, mut rx, _cancel, handle) = rt.spawn(pipeline);
-
-    // Drain the "final output receiver" (since our sink outputs `()`),
-    // to prevent upstream send failures caused by a dropped receiver.
-    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let (tx, _cancel, handle) = rt.spawn_sink(pipeline);
 
     // Start
     tx.send(())
@@ -131,7 +127,6 @@ async fn main() -> Result<()> {
 
     // Wait
     handle.await??;
-    drain.await.map_err(Error::Join)?;
 
     // Print collected values
     let out = collected.lock().unwrap();

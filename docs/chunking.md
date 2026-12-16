@@ -16,7 +16,7 @@ Each `Chunk` keeps what retrieval needs:
 Because ids depend on content and not on position, ingesting a document again
 overwrites its chunks, and unchanged chunks keep their ids. Chunks whose text
 changed get new ids, and the old ones stay in your store: see
-[replacing documents](stores.md#replacing-documents).
+[incremental ingestion](incremental.md), which deletes them.
 
 ## Chunkers
 
@@ -41,12 +41,22 @@ Sizes are checked on the final text of each chunk, so they are a real limit and
 not an estimate. Use the tokenizer of the model you embed with: implement
 `Tokenizer` for others, and `Chunker` for your own splitting rules.
 
+As a stage, a chunker has one worker. If it is the bottleneck, `chunk_with` chunks
+several documents in parallel:
+
+```rust,ignore
+let pipeline = documents.pipe(chunk_with(chunker)).flatten();
+let rt = Runtime::new().concurrency_stage("chunker", 4);
+```
+
 `MarkdownChunker` leaves heading lines out of `text` and puts them in
-`headings`. Embed `chunk.embedding_text()`, which includes them.
+`headings`. Embed `chunk.embedding_text()`, which includes them, as
+[`embed_with`](embeddings.md#in-a-pipeline) does.
 
 The whole text of a document is in memory while it is chunked. Memory use is
 bounded by document size times channel capacity, so use a small `buffer_stage`
-for `"chunker"` if documents are large.
+for the stages that receive documents if they are large: `"chunker"`, or
+`"changes"` with `Incremental`.
 
 ## Batching
 

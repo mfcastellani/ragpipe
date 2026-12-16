@@ -6,7 +6,7 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use crate::error::Result;
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::pipe::Pipe;
-use crate::pipeline::stage;
+use crate::pipeline::stage::{self, StageIo};
 
 /// Groups items into `Vec`s, for APIs that are faster or cheaper in bulk.
 ///
@@ -74,17 +74,18 @@ impl<T: Send + 'static> Pipe<T, Vec<T>> for Batcher<T> {
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        let name = "batch";
+        let mut io = StageIo::new("batch", &cancel);
         let mut batch = Vec::new();
         let mut batch_weight = 0usize;
         let mut deadline = None;
 
         loop {
-            let next = stage::recv(&mut input, &cancel, name);
+            let next = io.recv(&mut input);
             let next = match deadline {
                 Some(at) if !batch.is_empty() => tokio::time::timeout_at(at, next).await,
                 _ => Ok(next.await),
             };
+            io.resume(); // the timeout may have interrupted `recv`
             let started = Instant::now();
             match next {
                 Ok(Some(item)) => {
@@ -93,7 +94,7 @@ impl<T: Send + 'static> Pipe<T, Vec<T>> for Batcher<T> {
                     if too_heavy && !batch.is_empty() {
                         let full = std::mem::take(&mut batch);
                         batch_weight = 0;
-                        if !stage::send(&output, full, &cancel, name).await {
+                        if !io.send(&output, full).await {
                             return Ok(());
                         }
                     }
@@ -111,7 +112,7 @@ impl<T: Send + 'static> Pipe<T, Vec<T>> for Batcher<T> {
             }
             let full = std::mem::take(&mut batch);
             batch_weight = 0;
-            if !stage::send(&output, full, &cancel, name).await {
+            if !io.send(&output, full).await {
                 return Ok(());
             }
             stage::yield_if_slow(started).await;
@@ -119,7 +120,7 @@ impl<T: Send + 'static> Pipe<T, Vec<T>> for Batcher<T> {
 
         // After cancellation `send` refuses the leftovers.
         if !batch.is_empty() {
-            stage::send(&output, batch, &cancel, name).await;
+            io.send(&output, batch).await;
         }
         Ok(())
     }

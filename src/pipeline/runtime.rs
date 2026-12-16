@@ -8,20 +8,27 @@ use tokio::task::JoinHandle;
 use crate::error::{Error, Result};
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::config::{STAGE_CONFIG, StageConfig};
-use crate::pipeline::pipe::Pipe;
+use crate::pipeline::metrics::Metrics;
+use crate::pipeline::pipe::{Pipe, StageInfo};
 
+/// Settings for running pipelines. One `Runtime` can spawn several.
+///
+/// It runs on the current Tokio runtime and has no threads of its own.
 pub struct Runtime {
     buffer: usize,
     stage_buffers: HashMap<&'static str, usize>,
     stage_concurrencies: HashMap<&'static str, usize>,
+    metrics: Option<Metrics>,
 }
 
 impl Runtime {
+    /// Channels of 128 items, and one worker for each stage.
     pub fn new() -> Self {
         Self {
             buffer: 128,
             stage_buffers: HashMap::new(),
             stage_concurrencies: HashMap::new(),
+            metrics: None,
         }
     }
 
@@ -31,15 +38,17 @@ impl Runtime {
         self
     }
 
-    /// Override the intermediate channel buffer size for a specific named stage.
+    /// Override the channel buffer size for a specific named stage.
     ///
-    /// This applies to the channel feeding *into* the named stage. Useful for
+    /// This applies to the channel feeding *into* the named stage, which for the
+    /// first one is the channel of the returned `Sender`. Useful for
     /// tuning backpressure on slow or fast stages without affecting the global
     /// default.
     ///
     /// `map`, `filter` and `inspect` stages all share the names `"map"`,
     /// `"filter"` and `"inspect"`, so an override for those applies to every one
-    /// of them. The minimum is 1.
+    /// of them. The minimum is 1. A name that no stage has is ignored, with a
+    /// warning in the traces.
     pub fn buffer_stage(mut self, stage: &'static str, buffer: usize) -> Self {
         self.stage_buffers.insert(stage, buffer.max(1));
         self
@@ -52,11 +61,18 @@ impl Runtime {
     /// tasks that all read from the same input channel concurrently. Output
     /// ordering is **not** preserved unless the stage is marked `.ordered()`.
     ///
-    /// This setting has no effect on `map`, `filter`, `inspect`, or custom
-    /// [`Pipe`] implementations — only `try_map` and `try_map_ref` stages read
-    /// the concurrency configuration.
+    /// Only `try_map` and `try_map_ref` stages can have several workers. That
+    /// includes `embed_with`, `upsert_into`, `chunk_with` and both ends of
+    /// `Incremental`. For other stages, and for names that no stage has, the
+    /// setting is ignored, with a warning in the traces.
     pub fn concurrency_stage(mut self, stage: &'static str, workers: usize) -> Self {
         self.stage_concurrencies.insert(stage, workers.max(1));
+        self
+    }
+
+    /// Count what each stage does. Without this, nothing is measured.
+    pub fn metrics(mut self, metrics: &Metrics) -> Self {
+        self.metrics = Some(metrics.clone());
         self
     }
 
@@ -64,6 +80,7 @@ impl Runtime {
         StageConfig {
             buffers: Arc::new(self.stage_buffers.clone()),
             concurrencies: Arc::new(self.stage_concurrencies.clone()),
+            metrics: self.metrics.clone(),
         }
     }
 
@@ -142,6 +159,40 @@ impl Runtime {
         })
     }
 
+    /// Not an error, since one `Runtime` may be shared by different pipelines.
+    #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+    fn warn_about_unused_settings(&self, stages: &[StageInfo]) {
+        #[cfg(feature = "tracing")]
+        {
+            let warn = |setting, stage, reason| {
+                tracing::event!(
+                    tracing::Level::WARN,
+                    event = "ragpipe.setting.unused",
+                    setting = setting,
+                    stage = stage,
+                    reason = reason,
+                    "ragpipe.setting.unused"
+                );
+            };
+            for &stage in self.stage_buffers.keys() {
+                if !stages.iter().any(|s| s.name == stage) {
+                    warn("buffer_stage", stage, "no stage has this name");
+                }
+            }
+            for (&stage, &workers) in &self.stage_concurrencies {
+                if !stages.iter().any(|s| s.name == stage) {
+                    warn("concurrency_stage", stage, "no stage has this name");
+                } else if workers > 1 && !stages.iter().any(|s| s.name == stage && s.workers) {
+                    warn(
+                        "concurrency_stage",
+                        stage,
+                        "only try_map stages have workers",
+                    );
+                }
+            }
+        }
+    }
+
     /// Run `pipe` on its own task, alongside `drain`.
     fn launch<I, O, P>(
         &self,
@@ -154,8 +205,11 @@ impl Runtime {
         O: Send + 'static,
         P: Pipe<I, O> + 'static,
     {
-        let (tx_in, rx_in) = mpsc::channel::<I>(self.buffer);
+        let stages = pipe.stages();
+        self.warn_about_unused_settings(&stages);
         let buffer = self.buffer;
+        let first = stages.first().and_then(|s| self.stage_buffers.get(s.name));
+        let (tx_in, rx_in) = mpsc::channel::<I>(first.copied().unwrap_or(buffer));
         let cancel = CancelToken::default();
         let cancel_task = cancel.clone();
 

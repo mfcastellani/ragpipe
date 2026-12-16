@@ -29,6 +29,13 @@ jobs:
       - name: Tests (no default features)
         run: cargo test --no-default-features
 
+      - name: Examples
+        run: |
+          for example in backpressure_demo dead_letters error_recovery full_rag_pipeline \
+              incremental metrics ndjson ndjson_source runtime_config; do
+            timeout 120 cargo run --all-features --example "$example"
+          done
+
       - name: Docs
         run: |
           cargo doc --no-deps
@@ -53,6 +60,34 @@ jobs:
 
       - name: Tests
         run: cargo test --features qdrant --test qdrant -- --ignored
+
+      - name: Example
+        run: cargo run --features markdown,tiktoken,qdrant --example qdrant
+
+  pgvector:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Tests
+        run: cargo test --features pgvector --test pgvector -- --ignored
+
+      - name: Example
+        run: cargo run --features markdown,tiktoken,pgvector --example pgvector
 
   msrv:
     runs-on: ubuntu-latest

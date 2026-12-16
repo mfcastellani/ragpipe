@@ -1,3 +1,5 @@
+//! A sink for trying out byte pipelines.
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::mpsc::{Receiver, Sender};
@@ -5,8 +7,9 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use crate::error::Result;
 use crate::pipeline::cancel::CancelToken;
 use crate::pipeline::pipe::Pipe;
-use crate::pipeline::stage;
+use crate::pipeline::stage::StageIo;
 
+/// Final stage that prints the size of each message.
 pub struct DebugSink;
 
 #[async_trait]
@@ -22,7 +25,8 @@ impl Pipe<Bytes, ()> for DebugSink {
         _buffer: usize,
         cancel: CancelToken,
     ) -> Result<()> {
-        while let Some(chunk) = stage::recv(&mut input, &cancel, self.stage_name()).await {
+        let mut io = StageIo::new(self.stage_name(), &cancel);
+        while let Some(chunk) = io.recv(&mut input).await {
             println!("chunk: {} bytes", chunk.len());
         }
         Ok(())

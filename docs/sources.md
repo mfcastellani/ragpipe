@@ -31,10 +31,12 @@ unrelated, use `.per_message()`.
 
 ## NDJSON
 
+Files with a byte order mark, common on Windows, are accepted.
+
 Enable feature `ndjson` to decode line-delimited JSON from `Bytes` chunks without loading full files in memory:
 
 ```toml
-ragpipe = { git = "https://github.com/mfcastellani/ragpipe", features = ["ndjson"] }
+ragpipe = { version = "0.5", features = ["ndjson"] }
 ```
 
 Then use the `NdjsonDecoder` to decode chunks of JSON into `serde_json::Value`s:
@@ -61,6 +63,7 @@ going, decide per line with `on_invalid_line`:
 
 ```rust,ignore
 use ragpipe::ndjson::LineAction;
+use ragpipe::source::ndjson::NdjsonSource;
 
 let source = NdjsonSource::<serde_json::Value>::from_file("mocks/data.ndjson")
     .on_invalid_line(|bad| {
